@@ -1546,18 +1546,20 @@ fn html_error(status: StatusCode, message: &str, config: &AppConfig) -> Response
 }
 
 fn parse_duration(input: &str) -> Result<Duration, anyhow::Error> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("empty");
-    }
-    let (number, unit) = trimmed.split_at(trimmed.len() - 1);
-    let value: u64 = number.parse()?;
-    let seconds = match unit {
-        "m" => value * 60,
-        "h" => value * 60 * 60,
-        "d" => value * 60 * 60 * 24,
-        _ => return Err(anyhow::anyhow!("invalid unit")),
+    // Split off the last char, not the last byte: ?expires= is user input and
+    // a multi-byte final char would panic split_at.
+    let mut chars = input.trim().chars();
+    let unit = chars.next_back().ok_or_else(|| anyhow::anyhow!("empty"))?;
+    let value: u64 = chars.as_str().parse()?;
+    let unit_secs = match unit {
+        'm' => 60,
+        'h' => 60 * 60,
+        'd' => 60 * 60 * 24,
+        _ => anyhow::bail!("invalid unit"),
     };
+    let seconds = value
+        .checked_mul(unit_secs)
+        .ok_or_else(|| anyhow::anyhow!("too large"))?;
     Ok(Duration::from_secs(seconds))
 }
 
@@ -2057,6 +2059,9 @@ mod tests {
         assert!(parse_duration("12").is_err());
         assert!(parse_duration("xm").is_err());
         assert!(parse_duration("5w").is_err());
+        assert!(parse_duration("1é").is_err());
+        assert!(parse_duration("é").is_err());
+        assert!(parse_duration("999999999999999999d").is_err());
     }
 
     #[test]
@@ -2557,6 +2562,24 @@ mod tests {
         assert_eq!(data["success"], true);
         assert!(data["expires_in_seconds"].as_i64().unwrap() <= 1800);
         assert!(data["expires_in_seconds"].as_i64().unwrap() > 1700);
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_non_ascii_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(test_state(tmp.path()).await);
+
+        let response = app
+            .oneshot(
+                Request::put("/?expires=1%C3%A9")
+                    .header("content-length", "4")
+                    .body(Body::from("data"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
