@@ -771,6 +771,17 @@ async fn handle_upload(
         }
         hasher.update(&chunk);
     }
+    // tokio's File reports a write error on the next call, so the last
+    // chunk's error (e.g. a full disk) only surfaces here.
+    if file.flush().await.is_err() {
+        let _ = fs::remove_file(&file_path).await;
+        return upload_error(
+            response_mode,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "FILE_STORE_FAILED",
+            "Could not store the uploaded file.",
+        );
+    }
 
     // sha2 0.11's finalize() returns a hybrid_array::Array, which (unlike the
     // old generic_array) has no LowerHex impl, so format it byte by byte.
