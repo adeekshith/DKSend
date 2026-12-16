@@ -326,7 +326,7 @@ if (uploadForm) {
       : '';
     return `
       <div class="file-card">
-        <p><strong>${escapeHtml(data.filename)}</strong> (${Math.round(data.size_bytes / 1024)} KB)</p>
+        <p><strong>${escapeHtml(data.filename)}</strong> (${humanSize(data.size_bytes)})</p>
         ${warning}
         <div class="result-actions">
           <a class="btn btn-secondary" href="${escapeHtml(data.download_page_url)}" target="_blank" rel="noopener">Open download page</a>
