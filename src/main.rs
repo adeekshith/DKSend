@@ -399,7 +399,14 @@ fn build_router(state: AppState) -> Router {
         .route("/raw/{code}/{filename}", get(raw_download_named))
         .route("/admin", get(admin_page).post(admin_list_action))
         .route("/admin/delete/{code}", post(admin_delete_action))
-        .route("/delete/{code}", get(delete_confirm_page).post(delete_form_action))
+        // GET only renders the confirm page, so link prefetchers can't delete;
+        // DELETE makes the delete_url from upload responses work from curl.
+        .route(
+            "/delete/{code}",
+            get(delete_confirm_page)
+                .post(delete_form_action)
+                .delete(delete_api),
+        )
         .route(
             "/{code}",
             get(download_page_code)
@@ -611,9 +618,11 @@ async fn handle_upload(
         );
     }
 
+    // Piped uploads (`curl -T -`) arrive chunked with no Content-Length; for
+    // those the size, storage, and empty checks run while streaming instead.
     let content_length = match headers.get(header::CONTENT_LENGTH) {
         Some(value) => match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
-            Some(length) => length,
+            Some(length) => Some(length),
             None => {
                 return upload_error(
                     response_mode,
@@ -623,17 +632,10 @@ async fn handle_upload(
                 )
             }
         },
-        None => {
-            return upload_error(
-                response_mode,
-                StatusCode::BAD_REQUEST,
-                "CONTENT_LENGTH_REQUIRED",
-                "Content-Length header is required.",
-            )
-        }
+        None => None,
     };
 
-    if content_length == 0 {
+    if content_length == Some(0) {
         return upload_error(
             response_mode,
             StatusCode::BAD_REQUEST,
@@ -642,7 +644,7 @@ async fn handle_upload(
         );
     }
 
-    if content_length > state.config.max_file_size {
+    if content_length.is_some_and(|length| length > state.config.max_file_size) {
         return upload_error(
             response_mode,
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -655,7 +657,7 @@ async fn handle_upload(
     // has a row, and rare crash orphans are reclaimed by the cleanup loop.
     // Concurrent uploads can each pass this check, so the cap can overshoot
     // by up to MAX_FILE_SIZE per in-flight upload.
-    if let Some(cap) = state.config.max_total_storage {
+    let storage_left = if let Some(cap) = state.config.max_total_storage {
         let used = match sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads",
         )
@@ -672,16 +674,14 @@ async fn handle_upload(
                 )
             }
         };
-        if used.saturating_add(content_length) > cap {
-            log_access(&state.config, "upload", &[("ip", &client), ("status", "507")]);
-            return upload_error(
-                response_mode,
-                StatusCode::INSUFFICIENT_STORAGE,
-                "STORAGE_FULL",
-                "Server storage is full. Try again later.",
-            );
+        let left = cap.saturating_sub(used);
+        if content_length.is_some_and(|length| length > left) {
+            return storage_full(&state.config, response_mode, &client);
         }
-    }
+        Some(left)
+    } else {
+        None
+    };
 
     let filename = params
         .name
@@ -760,6 +760,10 @@ async fn handle_upload(
                 "File exceeds the configured size limit.",
             );
         }
+        if storage_left.is_some_and(|left| size_written > left) {
+            let _ = fs::remove_file(&file_path).await;
+            return storage_full(&state.config, response_mode, &client);
+        }
         if let Err(_) = file.write_all(&chunk).await {
             let _ = fs::remove_file(&file_path).await;
             return upload_error(
@@ -780,6 +784,15 @@ async fn handle_upload(
             StatusCode::INTERNAL_SERVER_ERROR,
             "FILE_STORE_FAILED",
             "Could not store the uploaded file.",
+        );
+    }
+    if size_written == 0 {
+        let _ = fs::remove_file(&file_path).await;
+        return upload_error(
+            response_mode,
+            StatusCode::BAD_REQUEST,
+            "FILE_EMPTY",
+            "Cannot upload an empty file.",
         );
     }
 
@@ -1533,6 +1546,16 @@ fn upload_error(mode: UploadResponseMode, status: StatusCode, code: &str, messag
         UploadResponseMode::Json => json_error(status, code, message),
         UploadResponseMode::Plain => plain_error(status, message),
     }
+}
+
+fn storage_full(config: &AppConfig, mode: UploadResponseMode, client: &str) -> Response {
+    log_access(config, "upload", &[("ip", client), ("status", "507")]);
+    upload_error(
+        mode,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "STORAGE_FULL",
+        "Server storage is full. Try again later.",
+    )
 }
 
 fn plain_error(status: StatusCode, message: &str) -> Response {
@@ -2421,26 +2444,62 @@ mod tests {
         assert!(!html.contains("content-block"), "text over the cap must not render inline");
     }
 
+    // A chunked upload as `curl -T -` sends it: no Content-Length header.
+    fn piped_put(path: &str, chunks: &[&'static str]) -> Request<Body> {
+        let chunks: Vec<Result<&'static str, std::io::Error>> =
+            chunks.iter().copied().map(Ok).collect();
+        Request::put(path)
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap()
+    }
+
+    fn stored_file_count(state: &AppState) -> usize {
+        std::fs::read_dir(state.config.data_dir.join("files")).unwrap().count()
+    }
+
     #[tokio::test]
-    async fn upload_requires_content_length() {
+    async fn piped_upload_without_content_length() {
         let tmp = tempfile::tempdir().unwrap();
         let state = test_state(tmp.path()).await;
-        let app = test_app(state);
 
-        let response = app
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=piped.txt", &["piped ", "upload"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["size_bytes"], 12);
+        let code = data["code"].as_str().unwrap();
+
+        // The size counted while streaming is what the raw download advertises
+        let download_resp = test_app(state)
             .oneshot(
-                Request::put("/")
-                    .body(Body::from("data"))
+                Request::get(format!("/raw/{code}/piped.txt"))
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(download_resp.headers().get(header::CONTENT_LENGTH).unwrap(), "12");
+        let body = download_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"piped upload");
+    }
 
+    #[tokio::test]
+    async fn piped_upload_empty_body_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=empty.txt", &[]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(data["success"], false);
-        assert_eq!(data["error"]["code"], "CONTENT_LENGTH_REQUIRED");
+        assert_eq!(data["error"]["code"], "FILE_EMPTY");
+        assert_eq!(stored_file_count(&state), 0, "the empty file must be removed");
     }
 
     #[tokio::test]
@@ -2482,6 +2541,20 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn piped_upload_too_large_rejected_while_streaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        state.config.max_file_size = 8;
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=big.bin", &["12345", "67890"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(stored_file_count(&state), 0, "the partial file must be removed");
     }
 
     #[tokio::test]
@@ -3005,6 +3078,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_url_works_with_delete_method_but_not_get() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, token) = upload_for_delete(&state).await;
+        let delete_url = format!("/delete/{code}?token={token}");
+        let file_path = state.config.data_dir.join("files").join(&code);
+
+        let response = test_app(state.clone())
+            .oneshot(Request::get(&delete_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(file_path.exists(), "GET must never delete");
+
+        for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let response = test_app(state.clone())
+                .oneshot(Request::delete(&delete_url).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        assert!(!file_path.exists(), "file should be gone after DELETE");
     }
 
     fn admin_post(path: &str, token: &str) -> Request<Body> {
@@ -3869,6 +3967,34 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(data["error"]["code"], "STORAGE_FULL");
+    }
+
+    #[tokio::test]
+    async fn piped_upload_storage_cap_counts_bytes_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        state.config.max_total_storage = Some(15);
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=a.txt", &["eleven", "bytes"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=b.txt", &["eleven", "bytes"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["error"]["code"], "STORAGE_FULL");
+        assert_eq!(stored_file_count(&state), 1, "the partial file must be removed");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM uploads")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[tokio::test]
