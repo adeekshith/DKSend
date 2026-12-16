@@ -41,7 +41,7 @@ The JSON response includes a `sha256` field with the hex-encoded SHA-256 digest 
 ```json
 {
   "success": true,
-  "code": "abc12",
+  "code": "abc123",
   "filename": "hello.txt",
   "size_bytes": 12,
   "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
@@ -131,13 +131,13 @@ The web UI follows this configuration: the client-side size check uses `MAX_FILE
 One line per request is written to stderr (where `docker logs` collects it):
 
 ```
-2026-06-10T18:21:03Z event=upload ip=1.2.3.4 status=201 code=ab3x9 size=11 file=report.pdf
-2026-06-10T18:22:41Z event=page ip=5.6.7.8 status=200 code=ab3x9
-2026-06-10T18:22:44Z event=download ip=5.6.7.8 status=200 code=ab3x9
-2026-06-10T18:25:02Z event=delete ip=1.2.3.4 status=200 code=ab3x9 outcome=deleted
+2026-06-10T18:21:03Z event=upload ip=1.2.3.4 status=201 code=ab3x9k size=11 file=report.pdf
+2026-06-10T18:22:41Z event=page ip=5.6.7.8 status=200 code=ab3x9k
+2026-06-10T18:22:44Z event=download ip=5.6.7.8 status=200 code=ab3x9k
+2026-06-10T18:25:02Z event=delete ip=1.2.3.4 status=200 code=ab3x9k outcome=deleted
 ```
 
-Events: `upload` (201/401/429/507), `page` and `download` (200/404/410/429 — 404s are what share-code guessing looks like), `delete` (with `outcome=`). Lines are grep-friendly: `grep 'status=404'`, `grep 'code=ab3x9'`. Set `ACCESS_LOG=0` to disable.
+Events: `upload` (201/401/429/507), `page` and `download` (200/404/410/429 — 404s are what share-code guessing looks like), `delete` (with `outcome=`). Lines are grep-friendly: `grep 'status=404'`, `grep 'code=ab3x9k'`. Set `ACCESS_LOG=0` to disable.
 
 ## Health check
 
@@ -270,6 +270,7 @@ DATA_DIR=/tmp/dksend-test cd tests/e2e && npx playwright test
 - Expiry is clamped to a minimum of 5 minutes and a maximum of `MAX_EXPIRY` (default 7 days).
 - Filenames in URLs are cosmetic; mismatches redirect to the canonical name.
 - Expired uploads return HTTP 410.
+- Share codes are 6 random characters from lowercase letters and digits without `o`/`0` (about 1.5 billion combinations), longer if a collision forces it. Codes from older versions, which started at 3 characters, keep working.
 
 ## Limits
 

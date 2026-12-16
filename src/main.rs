@@ -496,7 +496,9 @@ fn load_config() -> Result<AppConfig, anyhow::Error> {
         default_expiry,
         min_expiry,
         max_expiry,
-        code_min_len: 3,
+        // 34^6 is about 1.5 billion codes: out of reach for guessing at the
+        // lookup rate limit. Older, shorter codes still resolve.
+        code_min_len: 6,
         code_max_len: 8,
         code_retries: 5,
         brand_title,
@@ -1636,19 +1638,14 @@ async fn generate_code(pool: &Pool<Sqlite>, config: &AppConfig) -> Result<String
     Err(anyhow::anyhow!("code space exhausted"))
 }
 
+// Lowercase letters and digits minus the look-alike o and 0
+const CODE_ALPHABET: &[u8] = b"abcdefghijklmnpqrstuvwxyz123456789";
+
 fn random_code(length: usize) -> String {
     let mut rng = rand::rng();
-    let mut code = String::with_capacity(length);
-    while code.len() < length {
-        let ch = rng.sample(Alphanumeric) as char;
-        let lowered = ch.to_ascii_lowercase();
-        if lowered.is_ascii_lowercase() || lowered.is_ascii_digit() {
-            if lowered != 'o' && lowered != '0' {
-                code.push(lowered);
-            }
-        }
-    }
-    code
+    (0..length)
+        .map(|_| CODE_ALPHABET[rng.random_range(0..CODE_ALPHABET.len())] as char)
+        .collect()
 }
 
 fn parse_datetime(value: &str) -> Result<DateTime<Utc>, anyhow::Error> {
@@ -2034,7 +2031,7 @@ mod tests {
             default_expiry: Duration::from_secs(3600),
             min_expiry: Duration::from_secs(300),
             max_expiry: Duration::from_secs(86400),
-            code_min_len: 3,
+            code_min_len: 6,
             code_max_len: 8,
             code_retries: 5,
             brand_title: "Test".to_string(),
@@ -2109,6 +2106,54 @@ mod tests {
         assert!(code.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()));
         assert!(!code.contains('o'));
         assert!(!code.contains('0'));
+    }
+
+    #[test]
+    fn random_code_is_uniform_over_alphabet() {
+        // 1000 draws expected per character (sd ~31); digits used to come up
+        // half as often as letters
+        let code = random_code(CODE_ALPHABET.len() * 1000);
+        let mut counts = HashMap::new();
+        for ch in code.chars() {
+            assert!(CODE_ALPHABET.contains(&(ch as u8)), "unexpected '{ch}'");
+            *counts.entry(ch).or_insert(0) += 1;
+        }
+        assert_eq!(counts.len(), CODE_ALPHABET.len());
+        for (ch, count) in counts {
+            assert!((800..=1200).contains(&count), "'{ch}' drawn {count} times");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_legacy_code_still_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+
+        // Codes started at 3 characters before the minimum went to 6
+        let file_path = tmp.path().join("data").join("files").join("ab3");
+        tokio::fs::write(&file_path, b"old").await.unwrap();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?, ?, ?, ?, '')",
+        )
+        .bind("ab3")
+        .bind("old.txt")
+        .bind(file_path.to_string_lossy().to_string())
+        .bind(3i64)
+        .bind("")
+        .bind(now.to_rfc3339())
+        .bind((now + ChronoDuration::hours(1)).to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let response = test_app(state)
+            .oneshot(Request::get("/raw/ab3/old.txt").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"old");
     }
 
     #[test]
