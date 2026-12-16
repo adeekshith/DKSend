@@ -270,6 +270,7 @@ DATA_DIR=/tmp/dksend-test cd tests/e2e && npx playwright test
 - Expiry is clamped to a minimum of 5 minutes and a maximum of `MAX_EXPIRY` (default 7 days).
 - Filenames in URLs are cosmetic; mismatches redirect to the canonical name.
 - Expired uploads return HTTP 410.
+- Every response sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (delete links carry their token), `X-Frame-Options: DENY`, and a Content-Security-Policy that allows same-origin scripts, styles and requests only. Pages cannot be framed. If your reverse proxy adds its own copies of these headers, drop them: browsers enforce every CSP they receive, so a second one can only block more.
 
 ## Limits
 

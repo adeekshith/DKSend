@@ -382,8 +382,25 @@ async fn shutdown_signal() {
 // 58 KB qr.js.
 const STATIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
+// Sent on every response; browsers apply the CSP only to documents. No-referrer
+// because the delete page URL carries its token. The CSP admits same-origin
+// resources only, plus data: images for the inline SVG favicon. Pages need
+// nothing looser: no inline scripts, no style attributes (the QR SVG uses
+// presentation attributes, and app.js styles elements through CSSOM, which
+// CSP does not govern).
+const SECURITY_HEADERS: [(&str, &str); 4] = [
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    ("x-frame-options", "DENY"),
+    (
+        "content-security-policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    ),
+];
+
 fn build_router(state: AppState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(upload_page).put(upload_handler))
         .route("/healthz", get(healthz))
         .route("/static/{name}", get(static_asset))
@@ -407,7 +424,14 @@ fn build_router(state: AppState) -> Router {
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-store"),
-        ))
+        ));
+    for (name, value) in SECURITY_HEADERS {
+        router = router.layer(SetResponseHeaderLayer::if_not_present(
+            header::HeaderName::from_static(name),
+            header::HeaderValue::from_static(value),
+        ));
+    }
+    router
 }
 
 fn load_config() -> Result<AppConfig, anyhow::Error> {
@@ -3183,6 +3207,39 @@ mod tests {
             "no-store",
             "pages carry expiry countdowns and tokens"
         );
+    }
+
+    // A header set per route is easy to forget on the next route, so check
+    // pages, assets, raw downloads, the 404 page and the router's fallback.
+    #[tokio::test]
+    async fn every_response_carries_the_security_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+        let app = test_app(state);
+
+        for uri in [
+            "/".to_string(),
+            format!("/{code}"),
+            format!("/raw/{code}/victim.txt"),
+            "/static/app.js".to_string(),
+            "/healthz".to_string(),
+            "/zzz999".to_string(),
+            "/no/such/route".to_string(),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            for (name, value) in SECURITY_HEADERS {
+                assert_eq!(
+                    response.headers().get(name).map(|v| v.to_str().unwrap()),
+                    Some(value),
+                    "{name} on {uri}"
+                );
+            }
+        }
     }
 
     // The blanket outer layer must not clobber the routes that set their own
