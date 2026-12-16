@@ -19,7 +19,6 @@ RUN apk add --no-cache ca-certificates \
     && adduser -D -u 1000 dksend
 WORKDIR /app
 COPY --from=builder /dksend /dksend
-COPY --from=builder /app/static /app/static
 RUN mkdir -p /data && chown dksend:dksend /data
 
 ENV DATA_DIR=/data

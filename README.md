@@ -5,7 +5,7 @@ DKSend is a small, self-hostable temporary file sharing server with a clean CLI 
 - Upload via `curl` or the web UI (drag & drop, paste a screenshot, multiple files, live progress bar)
 - Short share codes, QR codes, SHA-256 integrity hashes, per-upload delete links
 - Optional upload token, total storage cap, per-IP rate limits, access log, admin page
-- Single static binary, SQLite storage, ~4 MB non-root Docker image, no external services
+- Single static binary (pages, CSS/JS and migrations compiled in, so it runs from any directory), SQLite storage, ~4 MB non-root Docker image, no external services
 
 ## Quick start
 
@@ -184,7 +184,7 @@ All common settings are documented inline as comments — uncomment what you nee
 
 ## Deploy from GHCR
 
-The GitHub Actions workflow publishes images (currently linux/amd64) to:
+The GitHub Actions workflow publishes images (currently linux/amd64) on each `v*` tag to the address below. A tag must match the `version` in `Cargo.toml` (tag `v0.1.18` for `0.1.18`), or the workflow fails before publishing.
 
 `ghcr.io/adeekshith/dksend`
 
@@ -270,6 +270,7 @@ DATA_DIR=/tmp/dksend-test cd tests/e2e && npx playwright test
 - Expiry is clamped to a minimum of 5 minutes and a maximum of `MAX_EXPIRY` (default 7 days).
 - Filenames in URLs are cosmetic; mismatches redirect to the canonical name.
 - Expired uploads return HTTP 410.
+- Every response sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (delete links carry their token), `X-Frame-Options: DENY`, and a Content-Security-Policy that allows same-origin scripts, styles and requests only. Pages cannot be framed. If your reverse proxy adds its own copies of these headers, drop them: browsers enforce every CSP they receive, so a second one can only block more.
 
 ## Limits
 
