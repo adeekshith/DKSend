@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, request::Parts, HeaderMap, StatusCode},
+    http::{header, request::Parts, HeaderMap, Method, Request, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, get_service, post},
     Router,
@@ -22,8 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 #[derive(Clone)]
@@ -993,25 +992,28 @@ async fn download_page(
 async fn raw_download_code(
     State(state): State<AppState>,
     ClientAddr(client_addr): ClientAddr,
+    method: Method,
     headers: HeaderMap,
     Path(code): Path<String>,
 ) -> Response {
-    raw_download(state, client_addr, headers, code).await
+    raw_download(state, client_addr, method, headers, code).await
 }
 
 async fn raw_download_named(
     State(state): State<AppState>,
     ClientAddr(client_addr): ClientAddr,
+    method: Method,
     headers: HeaderMap,
     Path((code, _filename)): Path<(String, String)>,
 ) -> Response {
-    raw_download(state, client_addr, headers, code).await
+    raw_download(state, client_addr, method, headers, code).await
 }
 
 async fn raw_download(
     state: AppState,
     client_addr: Option<SocketAddr>,
-    headers: HeaderMap,
+    method: Method,
+    mut headers: HeaderMap,
     code: String,
 ) -> Response {
     let client = client_ip(&headers, client_addr.as_ref());
@@ -1048,9 +1050,34 @@ async fn raw_download(
         return plain_error(StatusCode::GONE, "This file does not exist or is no longer available.");
     }
 
-    let file = match File::open(&record.stored_path).await {
-        Ok(file) => file,
-        Err(_) => {
+    // ServeFile answers Range, HEAD and conditional requests, so an interrupted
+    // download resumes (curl -C -, a browser's resume) instead of restarting.
+    let serve = |headers: HeaderMap| {
+        let mut request = Request::new(Body::empty());
+        *request.method_mut() = method.clone();
+        *request.headers_mut() = headers;
+        ServeFile::new(&record.stored_path).try_call(request)
+    };
+    let mut served = serve(headers.clone()).await;
+    // tower-http ignores If-Range. Honour it (RFC 9110 §13.1.5) so a resume
+    // validated against another file, such as a code reissued after expiry,
+    // gets the whole new file instead of its tail spliced onto the old one.
+    let stale_resume = match (&served, headers.get(header::IF_RANGE)) {
+        (Ok(response), Some(if_range)) => {
+            response.status() == StatusCode::PARTIAL_CONTENT
+                && ![header::ETAG, header::LAST_MODIFIED]
+                    .iter()
+                    .any(|name| response.headers().get(name) == Some(if_range))
+        }
+        _ => false,
+    };
+    if stale_resume {
+        headers.remove(header::RANGE);
+        served = serve(headers).await;
+    }
+    let mut response = match served {
+        Ok(response) if response.status() != StatusCode::NOT_FOUND => response.map(Body::new),
+        _ => {
             log_access(
                 &state.config,
                 "download",
@@ -1063,35 +1090,44 @@ async fn raw_download(
     log_access(
         &state.config,
         "download",
-        &[("ip", &client), ("status", "200"), ("code", &code)],
+        &[("ip", &client), ("status", response.status().as_str()), ("code", &code)],
     );
-    let stream = ReaderStream::new(file);
-    let body = Body::from_stream(stream);
-    let mut response = body.into_response();
-    // Streamed bodies have no implicit length; set it from the record so
-    // clients can show download progress instead of an unknown size.
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        header::HeaderValue::from(record.size_bytes),
-    );
-    let filename = urlencoding::encode(&record.original_filename);
-    let content_disposition = format!("attachment; filename=\"{}\"", filename);
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/octet-stream"),
     );
-    response.headers_mut().insert(
+    headers.insert(
         header::CONTENT_DISPOSITION,
-        header::HeaderValue::from_str(&content_disposition).unwrap_or_else(|_| {
-            header::HeaderValue::from_static("attachment")
-        }),
+        content_disposition(&record.original_filename),
     );
-    response.headers_mut().insert(
+    headers.insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, max-age=0"),
     );
 
     response
+}
+
+// RFC 6266: a quoted ASCII fallback for clients that only read filename=
+// (curl -J among them), then the exact UTF-8 name in filename*, which browsers
+// prefer. The fallback replaces anything that could end the quoted string or
+// the header line, path separators, and %, which some clients decode.
+fn content_disposition(filename: &str) -> header::HeaderValue {
+    let fallback: String = filename
+        .chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '%' | '/' => '_',
+            ' '..='~' => ch,
+            _ => '_',
+        })
+        .collect();
+    let value = format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        urlencoding::encode(filename)
+    );
+    header::HeaderValue::from_str(&value)
+        .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"))
 }
 
 fn generate_delete_token() -> String {
@@ -2548,6 +2584,151 @@ mod tests {
         );
         let body = download_resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), content.as_bytes());
+    }
+
+    fn raw_request(code: &str, method: Method, headers: &[(header::HeaderName, &str)]) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/raw/{code}/victim.txt"));
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    // Large archives over slow links must resume (curl -C -, a browser's
+    // resume) rather than start again from byte zero.
+    #[tokio::test]
+    async fn raw_download_serves_a_byte_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await; // "delete me"
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes 7-8/9");
+        assert_eq!(headers[header::CONTENT_LENGTH], "2");
+        assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+        // A partial response keeps the full download's headers
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=0");
+        assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment;"));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"me");
+    }
+
+    // A resume validated against another file (a code reissued after expiry)
+    // must get the whole current file, not its tail.
+    #[tokio::test]
+    async fn raw_download_honours_if_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+
+        let full = test_app(state.clone())
+            .oneshot(raw_request(&code, Method::GET, &[]))
+            .await
+            .unwrap();
+        for validator in [header::ETAG, header::LAST_MODIFIED] {
+            let current = full.headers()[&validator].to_str().unwrap();
+            let response = test_app(state.clone())
+                .oneshot(raw_request(
+                    &code,
+                    Method::GET,
+                    &[(header::RANGE, "bytes=7-"), (header::IF_RANGE, current)],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{validator}");
+        }
+
+        let response = test_app(state)
+            .oneshot(raw_request(
+                &code,
+                Method::GET,
+                &[(header::RANGE, "bytes=7-"), (header::IF_RANGE, "\"another-file\"")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::CONTENT_RANGE).is_none());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"delete me");
+    }
+
+    // HEAD lets a client learn the size and range support before fetching
+    #[tokio::test]
+    async fn raw_download_answers_head_without_a_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::HEAD, &[]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "9");
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty());
+    }
+
+    // The expiry check runs before the file is opened, ranged or not
+    #[tokio::test]
+    async fn raw_download_of_an_expired_upload_is_gone_even_for_a_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+        sqlx::query("UPDATE uploads SET expires_at = ? WHERE code = ?")
+            .bind((Utc::now() - ChronoDuration::minutes(1)).to_rfc3339())
+            .bind(&code)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE);
+    }
+
+    // A row whose file is gone stays a plain 404, as before ServeFile
+    #[tokio::test]
+    async fn raw_download_of_a_missing_file_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+        std::fs::remove_file(state.config.data_dir.join("files").join(&code)).unwrap();
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::GET, &[]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"Not found.");
+    }
+
+    // filename= used to carry the percent-encoded name, so curl -OJ and some
+    // browsers saved my%20report.pdf. The name is user input, so nothing in
+    // it may end the quoted string or the header line.
+    #[test]
+    fn content_disposition_has_an_ascii_fallback_and_the_exact_name() {
+        assert_eq!(
+            content_disposition("my report.pdf"),
+            "attachment; filename=\"my report.pdf\"; filename*=UTF-8''my%20report.pdf"
+        );
+        assert_eq!(
+            content_disposition("a\"b\\c%d/é\r\n.txt"),
+            "attachment; filename=\"a_b_c_d____.txt\"; \
+             filename*=UTF-8''a%22b%5Cc%25d%2F%C3%A9%0D%0A.txt"
+        );
     }
 
     #[tokio::test]
