@@ -184,7 +184,7 @@ All common settings are documented inline as comments — uncomment what you nee
 
 ## Deploy from GHCR
 
-The GitHub Actions workflow publishes images (currently linux/amd64) to:
+The GitHub Actions workflow publishes images (currently linux/amd64) on each `v*` tag to the address below. A tag must match the `version` in `Cargo.toml` (tag `v0.1.18` for `0.1.18`), or the workflow fails before publishing.
 
 `ghcr.io/adeekshith/dksend`
 
