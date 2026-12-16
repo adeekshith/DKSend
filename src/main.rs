@@ -16,7 +16,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Pool, Row, Sqlite};
 use std::collections::HashMap;
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ struct AppConfig {
     base_url: Option<String>,
     cleanup_interval: Duration,
     access_log: bool,
+    trusted_proxies: Vec<IpNet>,
 }
 
 fn parse_bool(value: Option<&str>, default: bool) -> bool {
@@ -161,15 +162,81 @@ impl RateLimiter {
     }
 }
 
-fn client_ip(headers: &HeaderMap, addr: Option<&SocketAddr>) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| addr.map(|value| value.ip().to_string()))
-        .unwrap_or_else(|| "unknown".to_string())
+// A TRUSTED_PROXIES entry: an address and prefix length (a bare IP is a /32 or /128)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    fn parse(raw: &str) -> Option<IpNet> {
+        let (ip, prefix) = match raw.split_once('/') {
+            Some((ip, prefix)) => (ip, Some(prefix)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = ip.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u8>().ok().filter(|prefix| *prefix <= max)?,
+            None => max,
+        };
+        Some(IpNet { addr, prefix })
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        // to_canonical: a dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d
+        let (net, ip, bits) = match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => (u32::from(net) as u128, u32::from(ip) as u128, 32),
+            (IpAddr::V6(net), IpAddr::V6(ip)) => (u128::from(net), u128::from(ip), 128),
+            _ => return false,
+        };
+        // checked_shr: a /0 on IPv6 shifts by the full width, which >> rejects
+        let shift = bits - u32::from(self.prefix);
+        net.checked_shr(shift).unwrap_or(0) == ip.checked_shr(shift).unwrap_or(0)
+    }
+}
+
+fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpNet>, anyhow::Error> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            IpNet::parse(entry).ok_or_else(|| {
+                anyhow::anyhow!("TRUSTED_PROXIES: '{entry}' is not an IP or CIDR (e.g. 172.16.0.0/12)")
+            })
+        })
+        .collect()
+}
+
+// The socket peer is the client unless TRUSTED_PROXIES vouches for it; only
+// then is X-Forwarded-For worth reading. Each proxy appends the address it
+// received the request from, so walking from the right, the first hop that
+// isn't one of ours is the client and anything further left is client-supplied.
+fn client_ip(headers: &HeaderMap, addr: Option<&SocketAddr>, trusted: &[IpNet]) -> String {
+    let Some(peer) = addr.map(SocketAddr::ip) else {
+        return "unknown".to_string();
+    };
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|net| net.contains(ip));
+    let mut client = peer;
+    let hops = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .rev();
+    for hop in hops {
+        if !is_trusted(client) {
+            break;
+        }
+        let hop = hop.trim();
+        match hop.parse::<IpAddr>().or_else(|_| hop.parse::<SocketAddr>().map(|addr| addr.ip())) {
+            Ok(ip) => client = ip,
+            // Unparsable entry: stay on the last trusted hop rather than guess
+            Err(_) => break,
+        }
+    }
+    client.to_string()
 }
 
 // Infallible peer-address extractor. axum 0.8 dropped the blanket
@@ -490,6 +557,9 @@ fn load_config() -> Result<AppConfig, anyhow::Error> {
 
     let access_log = parse_bool(env::var("ACCESS_LOG").ok().as_deref(), true);
 
+    // Unset trusts no proxy: X-Forwarded-For is ignored and the peer is the client
+    let trusted_proxies = parse_trusted_proxies(&env::var("TRUSTED_PROXIES").unwrap_or_default())?;
+
     Ok(AppConfig {
         data_dir: PathBuf::from(data_dir),
         max_file_size,
@@ -512,6 +582,7 @@ fn load_config() -> Result<AppConfig, anyhow::Error> {
         base_url,
         cleanup_interval,
         access_log,
+        trusted_proxies,
     })
 }
 
@@ -589,7 +660,7 @@ async fn handle_upload(
     body: Body,
 ) -> Response {
     let response_mode = upload_response_mode(&headers, &params);
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
 
     if let Some(limiter) = &state.upload_limiter {
         if !limiter.allow(&client) {
@@ -911,7 +982,7 @@ async fn download_page(
     code: String,
     filename: Option<String>,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
 
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
@@ -1016,7 +1087,7 @@ async fn raw_download(
     headers: HeaderMap,
     code: String,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
 
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
@@ -1157,7 +1228,7 @@ async fn delete_api(
 ) -> Response {
     let token = params.token.unwrap_or_default();
     let outcome = perform_delete(&state, &code, &token).await;
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
         &state.config,
@@ -1232,7 +1303,7 @@ async fn delete_form_action(
     axum::Form(form): axum::Form<DeleteForm>,
 ) -> Response {
     let outcome = perform_delete(&state, &code, &form.token).await;
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
         &state.config,
@@ -1301,7 +1372,7 @@ async fn admin_list_action(
     if !admin_enabled(&state.config) {
         return admin_not_found(&state);
     }
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
             log_access(&state.config, "admin", &[("ip", &client), ("status", "429")]);
@@ -1334,7 +1405,7 @@ async fn admin_delete_action(
     if !admin_enabled(&state.config) {
         return admin_not_found(&state);
     }
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
             log_access(
@@ -2047,6 +2118,7 @@ mod tests {
             cleanup_interval: Duration::from_secs(3600),
             // Keep the test suite's stderr quiet
             access_log: false,
+            trusted_proxies: Vec::new(),
         }
     }
 
@@ -3782,13 +3854,111 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_prefers_forwarded_header() {
+    fn client_ip_ignores_forwarded_header_from_untrusted_peer() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 10.0.0.1"));
         let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        assert_eq!(client_ip(&headers, Some(&addr)), "1.2.3.4");
-        assert_eq!(client_ip(&HeaderMap::new(), Some(&addr)), "127.0.0.1");
-        assert_eq!(client_ip(&HeaderMap::new(), None), "unknown");
+        assert_eq!(client_ip(&headers, Some(&addr), &[]), "127.0.0.1");
+        let elsewhere = parse_trusted_proxies("10.0.0.0/8").unwrap();
+        assert_eq!(client_ip(&headers, Some(&addr), &elsewhere), "127.0.0.1");
+        assert_eq!(client_ip(&HeaderMap::new(), Some(&addr), &[]), "127.0.0.1");
+        assert_eq!(client_ip(&headers, None, &[]), "unknown");
+    }
+
+    #[test]
+    fn client_ip_walks_forwarded_header_from_trusted_peer() {
+        let trusted = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8").unwrap();
+        let peer: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let ip = |forwarded: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in forwarded {
+                headers.append("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+            }
+            client_ip(&headers, Some(&peer), &trusted)
+        };
+        // The first untrusted hop from the right wins; the client's own
+        // entries to its left are ignored
+        assert_eq!(ip(&["6.6.6.6, 1.2.3.4"]), "1.2.3.4");
+        assert_eq!(ip(&["6.6.6.6, 1.2.3.4, 10.1.2.3"]), "1.2.3.4");
+        assert_eq!(ip(&["6.6.6.6", "1.2.3.4"]), "1.2.3.4");
+        assert_eq!(ip(&["1.2.3.4:5678"]), "1.2.3.4");
+        assert_eq!(ip(&["[2001:db8::1]:443"]), "2001:db8::1");
+        // Every hop trusted: the farthest is the best we know
+        assert_eq!(ip(&["10.0.0.7, 10.0.0.8"]), "10.0.0.7");
+        // Unparsable hop or no header: stay on the last trusted address
+        assert_eq!(ip(&["1.2.3.4, bogus"]), "127.0.0.1");
+        assert_eq!(ip(&[]), "127.0.0.1");
+
+        // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:9999".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert_eq!(client_ip(&headers, Some(&mapped), &trusted), "1.2.3.4");
+    }
+
+    #[test]
+    fn trusted_proxies_parse_and_match() {
+        let nets = parse_trusted_proxies(" 172.16.0.0/12, 192.168.1.5 ,fd00::/8,").unwrap();
+        assert_eq!(nets.len(), 3);
+        let trusted = |ip: &str| nets.iter().any(|net| net.contains(ip.parse().unwrap()));
+        assert!(trusted("172.17.0.1"));
+        assert!(trusted("172.31.255.255"));
+        assert!(!trusted("172.32.0.1"));
+        assert!(trusted("192.168.1.5"));
+        assert!(!trusted("192.168.1.6"));
+        assert!(trusted("fd12::1"));
+        assert!(!trusted("fe80::1"));
+        assert!(parse_trusted_proxies("0.0.0.0/0").unwrap()[0].contains("8.8.8.8".parse().unwrap()));
+        assert!(parse_trusted_proxies("::/0").unwrap()[0].contains("2001:db8::1".parse().unwrap()));
+        assert!(parse_trusted_proxies("").unwrap().is_empty());
+        for bad in ["nope", "localhost", "10.0.0.0/", "10.0.0.0/33", "::/129"] {
+            assert!(parse_trusted_proxies(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn lookup_from(peer: &str, forwarded: &str) -> Request<Body> {
+        let mut request = Request::get("/nope")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        request
+    }
+
+    #[tokio::test]
+    async fn forwarded_header_only_honored_from_trusted_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        state.lookup_limiter = RateLimiter::new(1);
+
+        // A direct client rotating X-Forwarded-For stays in its own bucket
+        for (forwarded, expected) in [
+            ("1.1.1.1", StatusCode::NOT_FOUND),
+            ("2.2.2.2", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let response = test_app(state.clone())
+                .oneshot(lookup_from("203.0.113.7:4000", forwarded))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "untrusted, xff {forwarded}");
+        }
+
+        // Behind a trusted proxy, each forwarded client gets its own bucket
+        state.config.trusted_proxies = parse_trusted_proxies("172.16.0.0/12").unwrap();
+        state.lookup_limiter = RateLimiter::new(1);
+        for (forwarded, expected) in [
+            ("1.1.1.1", StatusCode::NOT_FOUND),
+            ("2.2.2.2", StatusCode::NOT_FOUND),
+            ("9.9.9.9, 1.1.1.1", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let response = test_app(state.clone())
+                .oneshot(lookup_from("172.17.0.1:4000", forwarded))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "trusted, xff {forwarded}");
+        }
     }
 
     #[tokio::test]
@@ -3828,16 +3998,14 @@ mod tests {
             ("5.6.7.8", StatusCode::CREATED),
         ] {
             let body = "hello";
-            let response = test_app(state.clone())
-                .oneshot(
-                    Request::put("/?name=f.txt")
-                        .header("content-length", body.len().to_string())
-                        .header("x-forwarded-for", ip)
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
+            let mut request = Request::put("/?name=f.txt")
+                .header("content-length", body.len().to_string())
+                .body(Body::from(body))
                 .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 4000)));
+            let response = test_app(state.clone()).oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected, "ip {ip}");
         }
     }
