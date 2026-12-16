@@ -109,9 +109,9 @@ All configuration is via environment variables; every one is optional.
 | `MAX_EXPIRY` | `7d` | Longest allowed lifetime. |
 | `RATE_LIMIT_UPLOADS_PER_MIN` | `20` (`0` disables) | Per-IP upload requests per minute. |
 | `RATE_LIMIT_LOOKUPS_PER_MIN` | `60` (`0` disables) | Per-IP download/page requests per minute (slows share-code guessing). |
-| `DATA_DIR` | `./data` (`/data` in Docker) | Storage path for the database and files. |
+| `DATA_DIR` | `./data` (`/data` in Docker) | Storage path for the database and files. Files are located from it at runtime, so the directory can be moved, or the server started from another working directory, without breaking links. |
 | `HOST` / `PORT` | `0.0.0.0` / `3000` | Bind address and listen port. |
-| `CLEANUP_INTERVAL` | `1h` (minimum `1m`) | How often expired uploads are purged. |
+| `CLEANUP_INTERVAL` | `1h` (minimum `1m`) | How often expired uploads are purged and orphaned files (no metadata row and untouched for a day, e.g. after a crash mid-upload) are deleted. |
 | `ACCESS_LOG` | on (`0`/`false`/`off` disables) | Per-request log lines on stderr. |
 | `BRAND_TITLE` | `Send Files` | HTML title and page heading. |
 | `BRAND_DESCRIPTION` | empty | Optional tagline below the heading. |
