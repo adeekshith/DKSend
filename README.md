@@ -5,7 +5,7 @@ DKSend is a small, self-hostable temporary file sharing server with a clean CLI 
 - Upload via `curl` or the web UI (drag & drop, paste a screenshot, multiple files, live progress bar)
 - Short share codes, QR codes, SHA-256 integrity hashes, per-upload delete links
 - Optional upload token, total storage cap, per-IP rate limits, access log, admin page
-- Single static binary, SQLite storage, ~4 MB non-root Docker image, no external services
+- Single static binary (pages, CSS/JS and migrations compiled in, so it runs from any directory), SQLite storage, ~4 MB non-root Docker image, no external services
 
 ## Quick start
 
