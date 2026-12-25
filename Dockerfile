@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.97-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache musl-dev build-base ca-certificates
 
@@ -12,7 +12,7 @@ COPY migrations ./migrations
 RUN cargo build --release \
     && cp /app/target/release/dksend /dksend
 
-FROM alpine:latest
+FROM alpine:3.25
 # uid 1000 matches the default first user on most hosts, so a bind-mounted
 # ./data created by that user works without a chown
 RUN apk add --no-cache ca-certificates \
