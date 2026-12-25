@@ -32,7 +32,10 @@ curl --upload-file ./hello.txt "http://localhost:3000/?expires=1h"
 curl --upload-file ./hello.txt "http://localhost:3000/?name=hello.txt"
 curl -H "Accept: text/plain" --upload-file ./hello.txt http://localhost:3000/hello.txt
 curl --upload-file ./hello.txt "http://localhost:3000/hello.txt?output=plain"
+tar c ./photos | curl --upload-file - http://localhost:3000/photos.tar
 ```
+
+Piped uploads (`--upload-file -`) stream without a `Content-Length`; `MAX_FILE_SIZE` and `MAX_TOTAL_STORAGE` are then enforced on the bytes as they arrive, and an upload that crosses either limit is cut off with 413 or 507 and nothing is kept.
 
 Responses are JSON (pretty-printed) by default. Use `Accept: text/plain` or `output=plain` for the share URL followed by `sha256:<hex>` on the next line.
 
@@ -41,7 +44,7 @@ The JSON response includes a `sha256` field with the hex-encoded SHA-256 digest 
 ```json
 {
   "success": true,
-  "code": "abc12",
+  "code": "abc123",
   "filename": "hello.txt",
   "size_bytes": 12,
   "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
@@ -76,7 +79,7 @@ The web UI has a **File / Text** toggle. Switch to **Text**, paste or type into 
 ## Download
 
 - Web page: `GET /{code}/{filename}` — shows filename, size, expiry, a QR code of the share link (handy for phone-to-laptop transfers), and the SHA-256 hash with a copy button so recipients can verify with `shasum -a 256 file`. The upload result panel shows the same QR code.
-- Raw file: `GET /raw/{code}/{filename}` — responses carry the exact `Content-Length`, so browsers and `curl` show real download progress.
+- Raw file: `GET /raw/{code}/{filename}` — responses carry the exact `Content-Length`, so browsers and `curl` show real download progress, and honour `Range`, so an interrupted download resumes where it stopped: re-run `curl -fL -C - -o <file> <url>`, or use a browser's resume. `Content-Disposition` carries the real filename: browsers save it exactly, and `curl -fLOJ <url>` saves an ASCII-safe version of it (curl won't combine `-J` with `-C -`, hence `-o` for resuming).
 
 Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, configs, `.log`/`.csv` files) render inline on the download page with a copy button, so recipients can read them without downloading. Larger or binary files keep the download-only view.
 
@@ -84,8 +87,8 @@ Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, co
 
 Every upload gets its own secret delete token, returned as `delete_token`/`delete_url` and shown in the web UI. Either:
 
-- Open the `delete_url` in a browser and confirm on the page, or
-- `curl -X DELETE "http://localhost:3000/{code}?token=<delete_token>"`
+- Open the `delete_url` in a browser and confirm on the page (opening it never deletes on its own, so link previews are safe), or
+- `curl -X DELETE "$delete_url"` (`DELETE /{code}?token=<delete_token>` works too)
 
 Deleting removes the file and its metadata immediately. A second delete returns 404. Uploads created before this feature have no delete token and can only expire.
 
@@ -109,6 +112,7 @@ All configuration is via environment variables; every one is optional.
 | `MAX_EXPIRY` | `7d` | Longest allowed lifetime. |
 | `RATE_LIMIT_UPLOADS_PER_MIN` | `20` (`0` disables) | Per-IP upload requests per minute. |
 | `RATE_LIMIT_LOOKUPS_PER_MIN` | `60` (`0` disables) | Per-IP download/page requests per minute (slows share-code guessing). |
+| `TRUSTED_PROXIES` | unset (no proxy trusted) | Comma-separated IPs/CIDRs of your reverse proxies, e.g. `172.16.0.0/12` in Docker. Only requests from these may name the client IP in `X-Forwarded-For`; see [Limits](#limits). An invalid entry stops startup. |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Storage path for the database and files. Files are located from it at runtime, so the directory can be moved, or the server started from another working directory, without breaking links. |
 | `HOST` / `PORT` | `0.0.0.0` / `3000` | Bind address and listen port. |
 | `CLEANUP_INTERVAL` | `1h` (minimum `1m`) | How often expired uploads are purged and orphaned files (no metadata row and untouched for a day, e.g. after a crash mid-upload) are deleted. |
@@ -131,13 +135,13 @@ The web UI follows this configuration: the client-side size check uses `MAX_FILE
 One line per request is written to stderr (where `docker logs` collects it):
 
 ```
-2026-06-10T18:21:03Z event=upload ip=1.2.3.4 status=201 code=ab3x9 size=11 file=report.pdf
-2026-06-10T18:22:41Z event=page ip=5.6.7.8 status=200 code=ab3x9
-2026-06-10T18:22:44Z event=download ip=5.6.7.8 status=200 code=ab3x9
-2026-06-10T18:25:02Z event=delete ip=1.2.3.4 status=200 code=ab3x9 outcome=deleted
+2026-06-10T18:21:03Z event=upload ip=1.2.3.4 status=201 code=ab3x9k size=11 file=report.pdf
+2026-06-10T18:22:41Z event=page ip=5.6.7.8 status=200 code=ab3x9k
+2026-06-10T18:22:44Z event=download ip=5.6.7.8 status=200 code=ab3x9k
+2026-06-10T18:25:02Z event=delete ip=1.2.3.4 status=200 code=ab3x9k outcome=deleted
 ```
 
-Events: `upload` (201/401/429/507), `page` and `download` (200/404/410/429 — 404s are what share-code guessing looks like), `delete` (with `outcome=`). Lines are grep-friendly: `grep 'status=404'`, `grep 'code=ab3x9'`. Set `ACCESS_LOG=0` to disable.
+Events: `upload` (201/401/429/507), `page` and `download` (200/404/410/429 — 404s are what share-code guessing looks like), `delete` (with `outcome=`). Lines are grep-friendly: `grep 'status=404'`, `grep 'code=ab3x9k'`. Set `ACCESS_LOG=0` to disable.
 
 ## Health check
 
@@ -270,11 +274,15 @@ DATA_DIR=/tmp/dksend-test cd tests/e2e && npx playwright test
 - Expiry is clamped to a minimum of 5 minutes and a maximum of `MAX_EXPIRY` (default 7 days).
 - Filenames in URLs are cosmetic; mismatches redirect to the canonical name.
 - Expired uploads return HTTP 410.
+- Share codes are 6 random characters from lowercase letters and digits without `o`/`0` (about 1.5 billion combinations), longer if a collision forces it. Codes from older versions, which started at 3 characters, keep working.
 
 ## Limits
 
 - When `MAX_TOTAL_STORAGE` is set, uploads that would exceed it are rejected with HTTP 507. Usage counts all uploads still on disk, including expired ones awaiting cleanup. Concurrent uploads are checked individually, so the cap can briefly overshoot by up to one `MAX_FILE_SIZE` per in-flight upload.
-- Rate-limited requests get HTTP 429 with a `Retry-After` header. Limits are keyed by client IP, using the first `X-Forwarded-For` entry when present (set by your reverse proxy) and the socket address otherwise. Lookup limits apply to download pages and raw downloads to slow share-code guessing.
+- Rate-limited requests get HTTP 429 with a `Retry-After` header. Lookup limits apply to download pages and raw downloads to slow share-code guessing.
+- Limits, and the access log's `ip=`, are keyed by client IP: by default the address of the connection itself. `X-Forwarded-For` is ignored, since any client can send it. Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's address: for requests from it, DKSend reads `X-Forwarded-For` from the right, skips addresses in `TRUSTED_PROXIES`, and takes the first one that isn't — the address your proxy saw. The proxy must append to the header, not pass the client's copy through (Caddy and Traefik do; nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+- In Docker, a proxy on the host reaching a published port shows up as the bridge gateway (e.g. `172.17.0.1`), and a proxy container as its address on the shared network; `TRUSTED_PROXIES=172.16.0.0/12` covers Docker's default networks (`docker network inspect` shows yours). Trust only addresses nothing but your proxy connects from: with a proxy on the host, publish the port on localhost only (`-p 127.0.0.1:3000:3000`); with a proxy container, don't publish DKSend's port at all.
+- **Upgrading:** earlier versions trusted `X-Forwarded-For` from anyone, so rotating the header got around the rate limits. Behind a reverse proxy without `TRUSTED_PROXIES`, every request now comes from the proxy: all clients share one rate-limit bucket and the access log shows the proxy's IP. Set `TRUSTED_PROXIES` when you upgrade.
 
 ## Database
 

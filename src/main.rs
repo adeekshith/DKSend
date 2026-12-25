@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, request::Parts, HeaderMap, StatusCode},
+    http::{header, request::Parts, HeaderMap, Method, Request, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, get_service, post},
     Router,
@@ -16,14 +16,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Pool, Row, Sqlite};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 #[derive(Clone)]
@@ -55,6 +54,7 @@ struct AppConfig {
     base_url: Option<String>,
     cleanup_interval: Duration,
     access_log: bool,
+    trusted_proxies: Vec<IpNet>,
 }
 
 fn parse_bool(value: Option<&str>, default: bool) -> bool {
@@ -161,15 +161,81 @@ impl RateLimiter {
     }
 }
 
-fn client_ip(headers: &HeaderMap, addr: Option<&SocketAddr>) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| addr.map(|value| value.ip().to_string()))
-        .unwrap_or_else(|| "unknown".to_string())
+// A TRUSTED_PROXIES entry: an address and prefix length (a bare IP is a /32 or /128)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    fn parse(raw: &str) -> Option<IpNet> {
+        let (ip, prefix) = match raw.split_once('/') {
+            Some((ip, prefix)) => (ip, Some(prefix)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = ip.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u8>().ok().filter(|prefix| *prefix <= max)?,
+            None => max,
+        };
+        Some(IpNet { addr, prefix })
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        // to_canonical: a dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d
+        let (net, ip, bits) = match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => (u32::from(net) as u128, u32::from(ip) as u128, 32),
+            (IpAddr::V6(net), IpAddr::V6(ip)) => (u128::from(net), u128::from(ip), 128),
+            _ => return false,
+        };
+        // checked_shr: a /0 on IPv6 shifts by the full width, which >> rejects
+        let shift = bits - u32::from(self.prefix);
+        net.checked_shr(shift).unwrap_or(0) == ip.checked_shr(shift).unwrap_or(0)
+    }
+}
+
+fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpNet>, anyhow::Error> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            IpNet::parse(entry).ok_or_else(|| {
+                anyhow::anyhow!("TRUSTED_PROXIES: '{entry}' is not an IP or CIDR (e.g. 172.16.0.0/12)")
+            })
+        })
+        .collect()
+}
+
+// The socket peer is the client unless TRUSTED_PROXIES vouches for it; only
+// then is X-Forwarded-For worth reading. Each proxy appends the address it
+// received the request from, so walking from the right, the first hop that
+// isn't one of ours is the client and anything further left is client-supplied.
+fn client_ip(headers: &HeaderMap, addr: Option<&SocketAddr>, trusted: &[IpNet]) -> String {
+    let Some(peer) = addr.map(SocketAddr::ip) else {
+        return "unknown".to_string();
+    };
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|net| net.contains(ip));
+    let mut client = peer;
+    let hops = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .rev();
+    for hop in hops {
+        if !is_trusted(client) {
+            break;
+        }
+        let hop = hop.trim();
+        match hop.parse::<IpAddr>().or_else(|_| hop.parse::<SocketAddr>().map(|addr| addr.ip())) {
+            Ok(ip) => client = ip,
+            // Unparsable entry: stay on the last trusted hop rather than guess
+            Err(_) => break,
+        }
+    }
+    client.to_string()
 }
 
 // Infallible peer-address extractor. axum 0.8 dropped the blanket
@@ -398,7 +464,14 @@ fn build_router(state: AppState) -> Router {
         .route("/raw/{code}/{filename}", get(raw_download_named))
         .route("/admin", get(admin_page).post(admin_list_action))
         .route("/admin/delete/{code}", post(admin_delete_action))
-        .route("/delete/{code}", get(delete_confirm_page).post(delete_form_action))
+        // GET only renders the confirm page, so link prefetchers can't delete;
+        // DELETE makes the delete_url from upload responses work from curl.
+        .route(
+            "/delete/{code}",
+            get(delete_confirm_page)
+                .post(delete_form_action)
+                .delete(delete_api),
+        )
         .route(
             "/{code}",
             get(download_page_code)
@@ -489,13 +562,18 @@ fn load_config() -> Result<AppConfig, anyhow::Error> {
 
     let access_log = parse_bool(env::var("ACCESS_LOG").ok().as_deref(), true);
 
+    // Unset trusts no proxy: X-Forwarded-For is ignored and the peer is the client
+    let trusted_proxies = parse_trusted_proxies(&env::var("TRUSTED_PROXIES").unwrap_or_default())?;
+
     Ok(AppConfig {
         data_dir: PathBuf::from(data_dir),
         max_file_size,
         default_expiry,
         min_expiry,
         max_expiry,
-        code_min_len: 3,
+        // 34^6 is about 1.5 billion codes: out of reach for guessing at the
+        // lookup rate limit. Older, shorter codes still resolve.
+        code_min_len: 6,
         code_max_len: 8,
         code_retries: 5,
         brand_title,
@@ -509,6 +587,7 @@ fn load_config() -> Result<AppConfig, anyhow::Error> {
         base_url,
         cleanup_interval,
         access_log,
+        trusted_proxies,
     })
 }
 
@@ -586,7 +665,7 @@ async fn handle_upload(
     body: Body,
 ) -> Response {
     let response_mode = upload_response_mode(&headers, &params);
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
 
     if let Some(limiter) = &state.upload_limiter {
         if !limiter.allow(&client) {
@@ -610,9 +689,11 @@ async fn handle_upload(
         );
     }
 
+    // Piped uploads (`curl -T -`) arrive chunked with no Content-Length; for
+    // those the size, storage, and empty checks run while streaming instead.
     let content_length = match headers.get(header::CONTENT_LENGTH) {
         Some(value) => match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
-            Some(length) => length,
+            Some(length) => Some(length),
             None => {
                 return upload_error(
                     response_mode,
@@ -622,17 +703,10 @@ async fn handle_upload(
                 )
             }
         },
-        None => {
-            return upload_error(
-                response_mode,
-                StatusCode::BAD_REQUEST,
-                "CONTENT_LENGTH_REQUIRED",
-                "Content-Length header is required.",
-            )
-        }
+        None => None,
     };
 
-    if content_length == 0 {
+    if content_length == Some(0) {
         return upload_error(
             response_mode,
             StatusCode::BAD_REQUEST,
@@ -641,7 +715,7 @@ async fn handle_upload(
         );
     }
 
-    if content_length > state.config.max_file_size {
+    if content_length.is_some_and(|length| length > state.config.max_file_size) {
         return upload_error(
             response_mode,
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -654,7 +728,7 @@ async fn handle_upload(
     // has a row. Orphaned files have none, so they don't count here until
     // sweep_orphans deletes them. Concurrent uploads can each pass this check,
     // so the cap can overshoot by up to MAX_FILE_SIZE per in-flight upload.
-    if let Some(cap) = state.config.max_total_storage {
+    let storage_left = if let Some(cap) = state.config.max_total_storage {
         let used = match sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads",
         )
@@ -671,16 +745,14 @@ async fn handle_upload(
                 )
             }
         };
-        if used.saturating_add(content_length) > cap {
-            log_access(&state.config, "upload", &[("ip", &client), ("status", "507")]);
-            return upload_error(
-                response_mode,
-                StatusCode::INSUFFICIENT_STORAGE,
-                "STORAGE_FULL",
-                "Server storage is full. Try again later.",
-            );
+        let left = cap.saturating_sub(used);
+        if content_length.is_some_and(|length| length > left) {
+            return storage_full(&state.config, response_mode, &client);
         }
-    }
+        Some(left)
+    } else {
+        None
+    };
 
     let filename = params
         .name
@@ -759,6 +831,10 @@ async fn handle_upload(
                 "File exceeds the configured size limit.",
             );
         }
+        if storage_left.is_some_and(|left| size_written > left) {
+            let _ = fs::remove_file(&file_path).await;
+            return storage_full(&state.config, response_mode, &client);
+        }
         if let Err(_) = file.write_all(&chunk).await {
             let _ = fs::remove_file(&file_path).await;
             return upload_error(
@@ -779,6 +855,15 @@ async fn handle_upload(
             StatusCode::INTERNAL_SERVER_ERROR,
             "FILE_STORE_FAILED",
             "Could not store the uploaded file.",
+        );
+    }
+    if size_written == 0 {
+        let _ = fs::remove_file(&file_path).await;
+        return upload_error(
+            response_mode,
+            StatusCode::BAD_REQUEST,
+            "FILE_EMPTY",
+            "Cannot upload an empty file.",
         );
     }
 
@@ -910,7 +995,7 @@ async fn download_page(
     code: String,
     filename: Option<String>,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
 
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
@@ -994,28 +1079,31 @@ async fn download_page(
 async fn raw_download_code(
     State(state): State<AppState>,
     ClientAddr(client_addr): ClientAddr,
+    method: Method,
     headers: HeaderMap,
     Path(code): Path<String>,
 ) -> Response {
-    raw_download(state, client_addr, headers, code).await
+    raw_download(state, client_addr, method, headers, code).await
 }
 
 async fn raw_download_named(
     State(state): State<AppState>,
     ClientAddr(client_addr): ClientAddr,
+    method: Method,
     headers: HeaderMap,
     Path((code, _filename)): Path<(String, String)>,
 ) -> Response {
-    raw_download(state, client_addr, headers, code).await
+    raw_download(state, client_addr, method, headers, code).await
 }
 
 async fn raw_download(
     state: AppState,
     client_addr: Option<SocketAddr>,
-    headers: HeaderMap,
+    method: Method,
+    mut headers: HeaderMap,
     code: String,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
 
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
@@ -1049,9 +1137,35 @@ async fn raw_download(
         return plain_error(StatusCode::GONE, "This file does not exist or is no longer available.");
     }
 
-    let file = match File::open(upload_file_path(&state.config, &record.code)).await {
-        Ok(file) => file,
-        Err(_) => {
+    // ServeFile answers Range, HEAD and conditional requests, so an interrupted
+    // download resumes (curl -C -, a browser's resume) instead of restarting.
+    let file_path = upload_file_path(&state.config, &record.code);
+    let serve = |headers: HeaderMap| {
+        let mut request = Request::new(Body::empty());
+        *request.method_mut() = method.clone();
+        *request.headers_mut() = headers;
+        ServeFile::new(&file_path).try_call(request)
+    };
+    let mut served = serve(headers.clone()).await;
+    // tower-http ignores If-Range. Honour it (RFC 9110 §13.1.5) so a resume
+    // validated against another file, such as a code reissued after expiry,
+    // gets the whole new file instead of its tail spliced onto the old one.
+    let stale_resume = match (&served, headers.get(header::IF_RANGE)) {
+        (Ok(response), Some(if_range)) => {
+            response.status() == StatusCode::PARTIAL_CONTENT
+                && ![header::ETAG, header::LAST_MODIFIED]
+                    .iter()
+                    .any(|name| response.headers().get(name) == Some(if_range))
+        }
+        _ => false,
+    };
+    if stale_resume {
+        headers.remove(header::RANGE);
+        served = serve(headers).await;
+    }
+    let mut response = match served {
+        Ok(response) if response.status() != StatusCode::NOT_FOUND => response.map(Body::new),
+        _ => {
             log_access(
                 &state.config,
                 "download",
@@ -1064,35 +1178,44 @@ async fn raw_download(
     log_access(
         &state.config,
         "download",
-        &[("ip", &client), ("status", "200"), ("code", &code)],
+        &[("ip", &client), ("status", response.status().as_str()), ("code", &code)],
     );
-    let stream = ReaderStream::new(file);
-    let body = Body::from_stream(stream);
-    let mut response = body.into_response();
-    // Streamed bodies have no implicit length; set it from the record so
-    // clients can show download progress instead of an unknown size.
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        header::HeaderValue::from(record.size_bytes),
-    );
-    let filename = urlencoding::encode(&record.original_filename);
-    let content_disposition = format!("attachment; filename=\"{}\"", filename);
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/octet-stream"),
     );
-    response.headers_mut().insert(
+    headers.insert(
         header::CONTENT_DISPOSITION,
-        header::HeaderValue::from_str(&content_disposition).unwrap_or_else(|_| {
-            header::HeaderValue::from_static("attachment")
-        }),
+        content_disposition(&record.original_filename),
     );
-    response.headers_mut().insert(
+    headers.insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, max-age=0"),
     );
 
     response
+}
+
+// RFC 6266: a quoted ASCII fallback for clients that only read filename=
+// (curl -J among them), then the exact UTF-8 name in filename*, which browsers
+// prefer. The fallback replaces anything that could end the quoted string or
+// the header line, path separators, and %, which some clients decode.
+fn content_disposition(filename: &str) -> header::HeaderValue {
+    let fallback: String = filename
+        .chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '%' | '/' => '_',
+            ' '..='~' => ch,
+            _ => '_',
+        })
+        .collect();
+    let value = format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        urlencoding::encode(filename)
+    );
+    header::HeaderValue::from_str(&value)
+        .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"))
 }
 
 fn generate_delete_token() -> String {
@@ -1156,7 +1279,7 @@ async fn delete_api(
 ) -> Response {
     let token = params.token.unwrap_or_default();
     let outcome = perform_delete(&state, &code, &token).await;
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
         &state.config,
@@ -1231,7 +1354,7 @@ async fn delete_form_action(
     axum::Form(form): axum::Form<DeleteForm>,
 ) -> Response {
     let outcome = perform_delete(&state, &code, &form.token).await;
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
         &state.config,
@@ -1300,7 +1423,7 @@ async fn admin_list_action(
     if !admin_enabled(&state.config) {
         return admin_not_found(&state);
     }
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
             log_access(&state.config, "admin", &[("ip", &client), ("status", "429")]);
@@ -1333,7 +1456,7 @@ async fn admin_delete_action(
     if !admin_enabled(&state.config) {
         return admin_not_found(&state);
     }
-    let client = client_ip(&headers, client_addr.as_ref());
+    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
             log_access(
@@ -1588,6 +1711,16 @@ fn upload_error(mode: UploadResponseMode, status: StatusCode, code: &str, messag
     }
 }
 
+fn storage_full(config: &AppConfig, mode: UploadResponseMode, client: &str) -> Response {
+    log_access(config, "upload", &[("ip", client), ("status", "507")]);
+    upload_error(
+        mode,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "STORAGE_FULL",
+        "Server storage is full. Try again later.",
+    )
+}
+
 fn plain_error(status: StatusCode, message: &str) -> Response {
     (status, message.to_string()).into_response()
 }
@@ -1689,19 +1822,14 @@ async fn generate_code(pool: &Pool<Sqlite>, config: &AppConfig) -> Result<String
     Err(anyhow::anyhow!("code space exhausted"))
 }
 
+// Lowercase letters and digits minus the look-alike o and 0
+const CODE_ALPHABET: &[u8] = b"abcdefghijklmnpqrstuvwxyz123456789";
+
 fn random_code(length: usize) -> String {
     let mut rng = rand::rng();
-    let mut code = String::with_capacity(length);
-    while code.len() < length {
-        let ch = rng.sample(Alphanumeric) as char;
-        let lowered = ch.to_ascii_lowercase();
-        if lowered.is_ascii_lowercase() || lowered.is_ascii_digit() {
-            if lowered != 'o' && lowered != '0' {
-                code.push(lowered);
-            }
-        }
-    }
-    code
+    (0..length)
+        .map(|_| CODE_ALPHABET[rng.random_range(0..CODE_ALPHABET.len())] as char)
+        .collect()
 }
 
 fn parse_datetime(value: &str) -> Result<DateTime<Utc>, anyhow::Error> {
@@ -2087,7 +2215,7 @@ mod tests {
             default_expiry: Duration::from_secs(3600),
             min_expiry: Duration::from_secs(300),
             max_expiry: Duration::from_secs(86400),
-            code_min_len: 3,
+            code_min_len: 6,
             code_max_len: 8,
             code_retries: 5,
             brand_title: "Test".to_string(),
@@ -2103,6 +2231,7 @@ mod tests {
             cleanup_interval: Duration::from_secs(3600),
             // Keep the test suite's stderr quiet
             access_log: false,
+            trusted_proxies: Vec::new(),
         }
     }
 
@@ -2162,6 +2291,54 @@ mod tests {
         assert!(code.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()));
         assert!(!code.contains('o'));
         assert!(!code.contains('0'));
+    }
+
+    #[test]
+    fn random_code_is_uniform_over_alphabet() {
+        // 1000 draws expected per character (sd ~31); digits used to come up
+        // half as often as letters
+        let code = random_code(CODE_ALPHABET.len() * 1000);
+        let mut counts = HashMap::new();
+        for ch in code.chars() {
+            assert!(CODE_ALPHABET.contains(&(ch as u8)), "unexpected '{ch}'");
+            *counts.entry(ch).or_insert(0) += 1;
+        }
+        assert_eq!(counts.len(), CODE_ALPHABET.len());
+        for (ch, count) in counts {
+            assert!((800..=1200).contains(&count), "'{ch}' drawn {count} times");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_legacy_code_still_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+
+        // Codes started at 3 characters before the minimum went to 6
+        let file_path = tmp.path().join("data").join("files").join("ab3");
+        tokio::fs::write(&file_path, b"old").await.unwrap();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?, ?, ?, ?, '')",
+        )
+        .bind("ab3")
+        .bind("old.txt")
+        .bind(file_path.to_string_lossy().to_string())
+        .bind(3i64)
+        .bind("")
+        .bind(now.to_rfc3339())
+        .bind((now + ChronoDuration::hours(1)).to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let response = test_app(state)
+            .oneshot(Request::get("/raw/ab3/old.txt").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"old");
     }
 
     #[test]
@@ -2474,26 +2651,62 @@ mod tests {
         assert!(!html.contains("content-block"), "text over the cap must not render inline");
     }
 
+    // A chunked upload as `curl -T -` sends it: no Content-Length header.
+    fn piped_put(path: &str, chunks: &[&'static str]) -> Request<Body> {
+        let chunks: Vec<Result<&'static str, std::io::Error>> =
+            chunks.iter().copied().map(Ok).collect();
+        Request::put(path)
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap()
+    }
+
+    fn stored_file_count(state: &AppState) -> usize {
+        std::fs::read_dir(state.config.data_dir.join("files")).unwrap().count()
+    }
+
     #[tokio::test]
-    async fn upload_requires_content_length() {
+    async fn piped_upload_without_content_length() {
         let tmp = tempfile::tempdir().unwrap();
         let state = test_state(tmp.path()).await;
-        let app = test_app(state);
 
-        let response = app
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=piped.txt", &["piped ", "upload"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["size_bytes"], 12);
+        let code = data["code"].as_str().unwrap();
+
+        // The size counted while streaming is what the raw download advertises
+        let download_resp = test_app(state)
             .oneshot(
-                Request::put("/")
-                    .body(Body::from("data"))
+                Request::get(format!("/raw/{code}/piped.txt"))
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(download_resp.headers().get(header::CONTENT_LENGTH).unwrap(), "12");
+        let body = download_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"piped upload");
+    }
 
+    #[tokio::test]
+    async fn piped_upload_empty_body_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=empty.txt", &[]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(data["success"], false);
-        assert_eq!(data["error"]["code"], "CONTENT_LENGTH_REQUIRED");
+        assert_eq!(data["error"]["code"], "FILE_EMPTY");
+        assert_eq!(stored_file_count(&state), 0, "the empty file must be removed");
     }
 
     #[tokio::test]
@@ -2535,6 +2748,20 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn piped_upload_too_large_rejected_while_streaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        state.config.max_file_size = 8;
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=big.bin", &["12345", "67890"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(stored_file_count(&state), 0, "the partial file must be removed");
     }
 
     #[tokio::test]
@@ -2639,6 +2866,151 @@ mod tests {
         );
         let body = download_resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), content.as_bytes());
+    }
+
+    fn raw_request(code: &str, method: Method, headers: &[(header::HeaderName, &str)]) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/raw/{code}/victim.txt"));
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    // Large archives over slow links must resume (curl -C -, a browser's
+    // resume) rather than start again from byte zero.
+    #[tokio::test]
+    async fn raw_download_serves_a_byte_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await; // "delete me"
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes 7-8/9");
+        assert_eq!(headers[header::CONTENT_LENGTH], "2");
+        assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+        // A partial response keeps the full download's headers
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=0");
+        assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment;"));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"me");
+    }
+
+    // A resume validated against another file (a code reissued after expiry)
+    // must get the whole current file, not its tail.
+    #[tokio::test]
+    async fn raw_download_honours_if_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+
+        let full = test_app(state.clone())
+            .oneshot(raw_request(&code, Method::GET, &[]))
+            .await
+            .unwrap();
+        for validator in [header::ETAG, header::LAST_MODIFIED] {
+            let current = full.headers()[&validator].to_str().unwrap();
+            let response = test_app(state.clone())
+                .oneshot(raw_request(
+                    &code,
+                    Method::GET,
+                    &[(header::RANGE, "bytes=7-"), (header::IF_RANGE, current)],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{validator}");
+        }
+
+        let response = test_app(state)
+            .oneshot(raw_request(
+                &code,
+                Method::GET,
+                &[(header::RANGE, "bytes=7-"), (header::IF_RANGE, "\"another-file\"")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::CONTENT_RANGE).is_none());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"delete me");
+    }
+
+    // HEAD lets a client learn the size and range support before fetching
+    #[tokio::test]
+    async fn raw_download_answers_head_without_a_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::HEAD, &[]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "9");
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty());
+    }
+
+    // The expiry check runs before the file is opened, ranged or not
+    #[tokio::test]
+    async fn raw_download_of_an_expired_upload_is_gone_even_for_a_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+        sqlx::query("UPDATE uploads SET expires_at = ? WHERE code = ?")
+            .bind((Utc::now() - ChronoDuration::minutes(1)).to_rfc3339())
+            .bind(&code)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE);
+    }
+
+    // A row whose file is gone stays a plain 404, as before ServeFile
+    #[tokio::test]
+    async fn raw_download_of_a_missing_file_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+        std::fs::remove_file(state.config.data_dir.join("files").join(&code)).unwrap();
+
+        let response = test_app(state)
+            .oneshot(raw_request(&code, Method::GET, &[]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"Not found.");
+    }
+
+    // filename= used to carry the percent-encoded name, so curl -OJ and some
+    // browsers saved my%20report.pdf. The name is user input, so nothing in
+    // it may end the quoted string or the header line.
+    #[test]
+    fn content_disposition_has_an_ascii_fallback_and_the_exact_name() {
+        assert_eq!(
+            content_disposition("my report.pdf"),
+            "attachment; filename=\"my report.pdf\"; filename*=UTF-8''my%20report.pdf"
+        );
+        assert_eq!(
+            content_disposition("a\"b\\c%d/é\r\n.txt"),
+            "attachment; filename=\"a_b_c_d____.txt\"; \
+             filename*=UTF-8''a%22b%5Cc%25d%2F%C3%A9%0D%0A.txt"
+        );
     }
 
     #[tokio::test]
@@ -3096,6 +3468,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_url_works_with_delete_method_but_not_get() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, token) = upload_for_delete(&state).await;
+        let delete_url = format!("/delete/{code}?token={token}");
+        let file_path = state.config.data_dir.join("files").join(&code);
+
+        let response = test_app(state.clone())
+            .oneshot(Request::get(&delete_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(file_path.exists(), "GET must never delete");
+
+        for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let response = test_app(state.clone())
+                .oneshot(Request::delete(&delete_url).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        assert!(!file_path.exists(), "file should be gone after DELETE");
     }
 
     fn admin_post(path: &str, token: &str) -> Request<Body> {
@@ -3825,13 +4222,111 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_prefers_forwarded_header() {
+    fn client_ip_ignores_forwarded_header_from_untrusted_peer() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 10.0.0.1"));
         let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        assert_eq!(client_ip(&headers, Some(&addr)), "1.2.3.4");
-        assert_eq!(client_ip(&HeaderMap::new(), Some(&addr)), "127.0.0.1");
-        assert_eq!(client_ip(&HeaderMap::new(), None), "unknown");
+        assert_eq!(client_ip(&headers, Some(&addr), &[]), "127.0.0.1");
+        let elsewhere = parse_trusted_proxies("10.0.0.0/8").unwrap();
+        assert_eq!(client_ip(&headers, Some(&addr), &elsewhere), "127.0.0.1");
+        assert_eq!(client_ip(&HeaderMap::new(), Some(&addr), &[]), "127.0.0.1");
+        assert_eq!(client_ip(&headers, None, &[]), "unknown");
+    }
+
+    #[test]
+    fn client_ip_walks_forwarded_header_from_trusted_peer() {
+        let trusted = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8").unwrap();
+        let peer: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let ip = |forwarded: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in forwarded {
+                headers.append("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+            }
+            client_ip(&headers, Some(&peer), &trusted)
+        };
+        // The first untrusted hop from the right wins; the client's own
+        // entries to its left are ignored
+        assert_eq!(ip(&["6.6.6.6, 1.2.3.4"]), "1.2.3.4");
+        assert_eq!(ip(&["6.6.6.6, 1.2.3.4, 10.1.2.3"]), "1.2.3.4");
+        assert_eq!(ip(&["6.6.6.6", "1.2.3.4"]), "1.2.3.4");
+        assert_eq!(ip(&["1.2.3.4:5678"]), "1.2.3.4");
+        assert_eq!(ip(&["[2001:db8::1]:443"]), "2001:db8::1");
+        // Every hop trusted: the farthest is the best we know
+        assert_eq!(ip(&["10.0.0.7, 10.0.0.8"]), "10.0.0.7");
+        // Unparsable hop or no header: stay on the last trusted address
+        assert_eq!(ip(&["1.2.3.4, bogus"]), "127.0.0.1");
+        assert_eq!(ip(&[]), "127.0.0.1");
+
+        // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:9999".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert_eq!(client_ip(&headers, Some(&mapped), &trusted), "1.2.3.4");
+    }
+
+    #[test]
+    fn trusted_proxies_parse_and_match() {
+        let nets = parse_trusted_proxies(" 172.16.0.0/12, 192.168.1.5 ,fd00::/8,").unwrap();
+        assert_eq!(nets.len(), 3);
+        let trusted = |ip: &str| nets.iter().any(|net| net.contains(ip.parse().unwrap()));
+        assert!(trusted("172.17.0.1"));
+        assert!(trusted("172.31.255.255"));
+        assert!(!trusted("172.32.0.1"));
+        assert!(trusted("192.168.1.5"));
+        assert!(!trusted("192.168.1.6"));
+        assert!(trusted("fd12::1"));
+        assert!(!trusted("fe80::1"));
+        assert!(parse_trusted_proxies("0.0.0.0/0").unwrap()[0].contains("8.8.8.8".parse().unwrap()));
+        assert!(parse_trusted_proxies("::/0").unwrap()[0].contains("2001:db8::1".parse().unwrap()));
+        assert!(parse_trusted_proxies("").unwrap().is_empty());
+        for bad in ["nope", "localhost", "10.0.0.0/", "10.0.0.0/33", "::/129"] {
+            assert!(parse_trusted_proxies(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn lookup_from(peer: &str, forwarded: &str) -> Request<Body> {
+        let mut request = Request::get("/nope")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        request
+    }
+
+    #[tokio::test]
+    async fn forwarded_header_only_honored_from_trusted_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        state.lookup_limiter = RateLimiter::new(1);
+
+        // A direct client rotating X-Forwarded-For stays in its own bucket
+        for (forwarded, expected) in [
+            ("1.1.1.1", StatusCode::NOT_FOUND),
+            ("2.2.2.2", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let response = test_app(state.clone())
+                .oneshot(lookup_from("203.0.113.7:4000", forwarded))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "untrusted, xff {forwarded}");
+        }
+
+        // Behind a trusted proxy, each forwarded client gets its own bucket
+        state.config.trusted_proxies = parse_trusted_proxies("172.16.0.0/12").unwrap();
+        state.lookup_limiter = RateLimiter::new(1);
+        for (forwarded, expected) in [
+            ("1.1.1.1", StatusCode::NOT_FOUND),
+            ("2.2.2.2", StatusCode::NOT_FOUND),
+            ("9.9.9.9, 1.1.1.1", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let response = test_app(state.clone())
+                .oneshot(lookup_from("172.17.0.1:4000", forwarded))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "trusted, xff {forwarded}");
+        }
     }
 
     #[tokio::test]
@@ -3871,16 +4366,14 @@ mod tests {
             ("5.6.7.8", StatusCode::CREATED),
         ] {
             let body = "hello";
-            let response = test_app(state.clone())
-                .oneshot(
-                    Request::put("/?name=f.txt")
-                        .header("content-length", body.len().to_string())
-                        .header("x-forwarded-for", ip)
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
+            let mut request = Request::put("/?name=f.txt")
+                .header("content-length", body.len().to_string())
+                .body(Body::from(body))
                 .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 4000)));
+            let response = test_app(state.clone()).oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected, "ip {ip}");
         }
     }
@@ -3957,6 +4450,34 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(data["error"]["code"], "STORAGE_FULL");
+    }
+
+    #[tokio::test]
+    async fn piped_upload_storage_cap_counts_bytes_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        state.config.max_total_storage = Some(15);
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=a.txt", &["eleven", "bytes"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = test_app(state.clone())
+            .oneshot(piped_put("/?name=b.txt", &["eleven", "bytes"]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["error"]["code"], "STORAGE_FULL");
+        assert_eq!(stored_file_count(&state), 1, "the partial file must be removed");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM uploads")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[tokio::test]
