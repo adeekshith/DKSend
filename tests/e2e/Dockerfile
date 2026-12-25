@@ -24,7 +24,6 @@ WORKDIR /app
 
 # Copy server binary and runtime assets
 COPY --from=builder /app/target/debug/dksend ./dksend
-COPY --from=builder /app/static ./static
 COPY --from=builder /app/migrations ./migrations
 
 # Copy e2e test suite

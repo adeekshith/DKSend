@@ -360,6 +360,27 @@ describe('drag and drop upload', () => {
     assert.equal(labelMatches.length, 4, 'expected four row-label spans');
   });
 
+  it('labels the uploaded size in human units, so a short note is not "0 KB"', async () => {
+    const dom2 = makeDom();
+    loadApp(dom2, {
+      responses: [
+        { status: 200, json: { ...SUCCESS_JSON, size_bytes: 100 } },
+        { status: 200, json: { ...SUCCESS_JSON, size_bytes: 3 * 1024 * 1024 } },
+      ],
+    });
+    dom2.fileInput.files = [
+      { name: 'note.txt', size: 100 },
+      { name: 'big.bin', size: 3 * 1024 * 1024 },
+    ];
+    dom2.fileInput.dispatchEvent(makeEvent('change'));
+    dom2.uploadForm.dispatchEvent(makeEvent('submit'));
+    await new Promise((r) => setTimeout(r, 10));
+    const html = dom2.resultDiv.innerHTML;
+    assert.ok(html.includes('(100 B)'), `small upload shows bytes: ${html}`);
+    assert.ok(html.includes('(3.0 MB)'), 'large upload shows MB');
+    assert.ok(!html.includes('0 KB'));
+  });
+
   it('renders the delete link with a copy button', async () => {
     const file = { name: 'doc.pdf', size: 2048 };
     dom.dropZone.dispatchEvent(

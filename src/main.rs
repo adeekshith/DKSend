@@ -3,7 +3,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, Method, Request, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, get_service, post},
+    routing::{get, post},
     Router,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeFile;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 #[derive(Clone)]
@@ -448,18 +448,28 @@ async fn shutdown_signal() {
 // 58 KB qr.js.
 const STATIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
-fn build_router(state: AppState) -> Router {
-    let static_service = get_service(ServeDir::new("static")).layer(
-        SetResponseHeaderLayer::if_not_present(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static(STATIC_CACHE_CONTROL),
-        ),
-    );
+// Sent on every response; browsers apply the CSP only to documents. No-referrer
+// because the delete page URL carries its token. The CSP admits same-origin
+// resources only, plus data: images for the inline SVG favicon. Pages need
+// nothing looser: no inline scripts, no style attributes (the QR SVG uses
+// presentation attributes, and app.js styles elements through CSSOM, which
+// CSP does not govern).
+const SECURITY_HEADERS: [(&str, &str); 4] = [
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    ("x-frame-options", "DENY"),
+    (
+        "content-security-policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    ),
+];
 
-    Router::new()
+fn build_router(state: AppState) -> Router {
+    let mut router = Router::new()
         .route("/", get(upload_page).put(upload_handler))
         .route("/healthz", get(healthz))
-        .nest_service("/static", static_service)
+        .route("/static/{name}", get(static_asset))
         .route("/raw/{code}", get(raw_download_code))
         .route("/raw/{code}/{filename}", get(raw_download_named))
         .route("/admin", get(admin_page).post(admin_list_action))
@@ -487,7 +497,14 @@ fn build_router(state: AppState) -> Router {
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-store"),
-        ))
+        ));
+    for (name, value) in SECURITY_HEADERS {
+        router = router.layer(SetResponseHeaderLayer::if_not_present(
+            header::HeaderName::from_static(name),
+            header::HeaderValue::from_static(value),
+        ));
+    }
+    router
 }
 
 fn load_config() -> Result<AppConfig, anyhow::Error> {
@@ -1931,10 +1948,30 @@ trait RenderPage: askama::Template {
 }
 impl<T: askama::Template> RenderPage for T {}
 
-// Everything /static serves. Hashed together into one version, so a change to
-// any of them busts all three URLs — simpler than per-file versions and the
-// assets always ship as a set.
-const STATIC_ASSETS: [&str; 3] = ["app.css", "app.js", "qr.js"];
+// Everything /static serves, compiled in so the binary renders its pages from
+// any working directory, and nothing else in static/ is ever reachable.
+// Hashed together into one version, so a change to any of them busts all
+// three URLs — simpler than per-file versions and the assets always ship as
+// a set.
+const STATIC_ASSETS: [(&str, &str, &[u8]); 3] = [
+    ("app.css", "text/css; charset=utf-8", include_bytes!("../static/app.css")),
+    ("app.js", "text/javascript; charset=utf-8", include_bytes!("../static/app.js")),
+    ("qr.js", "text/javascript; charset=utf-8", include_bytes!("../static/qr.js")),
+];
+
+async fn static_asset(Path(name): Path<String>) -> Response {
+    match STATIC_ASSETS.iter().find(|(asset, _, _)| *asset == name) {
+        Some(&(_, content_type, bytes)) => (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, STATIC_CACHE_CONTROL),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
 
 // Static assets are served immutable for a year, so the version in their URL
 // must change whenever their bytes do. Deriving it from a content hash removes
@@ -1945,13 +1982,8 @@ fn asset_version() -> &'static str {
     VERSION
         .get_or_init(|| {
             let mut hasher = Sha256::new();
-            for name in STATIC_ASSETS {
-                match std::fs::read(std::path::Path::new("static").join(name)) {
-                    Ok(bytes) => hasher.update(&bytes),
-                    // A missing asset is already a 404 at request time; hash
-                    // the name so startup still succeeds with a stable value.
-                    Err(_) => hasher.update(name.as_bytes()),
-                }
+            for (_, _, bytes) in STATIC_ASSETS {
+                hasher.update(bytes);
             }
             let mut hex = String::with_capacity(12);
             for byte in hasher.finalize().iter().take(6) {
@@ -3582,8 +3614,8 @@ mod tests {
         assert!(html.contains(&format!(r#"action="/admin/delete/{code_a}""#)));
     }
 
-    // The static dir is served wholesale, so anything dropped in it ships to
-    // production and is publicly fetchable. Test code must not live there.
+    // The JS unit test once lived in static/ and was served with it. Only the
+    // embedded assets are reachable now; keep it that way.
     #[tokio::test]
     async fn static_dir_serves_no_test_code() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3604,16 +3636,32 @@ mod tests {
         );
     }
 
+    // Served from the binary, so the bytes must match the repo's static/ files
+    // and carry the type a browser needs to run them (strictly, under nosniff).
     #[tokio::test]
-    async fn static_dir_still_serves_page_assets() {
+    async fn static_serves_every_embedded_asset() {
         let tmp = tempfile::tempdir().unwrap();
         let app = test_app(test_state(tmp.path()).await);
 
-        let response = app
-            .oneshot(Request::get("/static/app.css").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        for (name, content_type, _) in STATIC_ASSETS {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/static/{name}?v={}", asset_version()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                content_type
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let on_disk = std::fs::read(format!("static/{name}")).unwrap();
+            assert_eq!(body.as_ref(), on_disk.as_slice(), "{name}");
+        }
     }
 
     #[tokio::test]
@@ -3648,6 +3696,50 @@ mod tests {
             "no-store",
             "pages carry expiry countdowns and tokens"
         );
+    }
+
+    // A header set per route is easy to forget on the next route, so check
+    // pages, assets, raw downloads, the 404 page and the router's fallback.
+    #[tokio::test]
+    async fn every_response_carries_the_security_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, _) = upload_for_delete(&state).await;
+        let app = test_app(state);
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+
+        for (request, status) in [
+            (get("/"), StatusCode::OK),
+            (get(&format!("/{code}")), StatusCode::TEMPORARY_REDIRECT),
+            (get(&format!("/{code}/victim.txt")), StatusCode::OK),
+            (raw_request(&code, Method::GET, &[]), StatusCode::OK),
+            // ServeFile builds these responses itself; the layers still apply.
+            (
+                raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]),
+                StatusCode::PARTIAL_CONTENT,
+            ),
+            (raw_request(&code, Method::HEAD, &[]), StatusCode::OK),
+            (get("/static/app.js"), StatusCode::OK),
+            (get("/healthz"), StatusCode::OK),
+            (get("/zzz999"), StatusCode::NOT_FOUND),
+            (get("/no/such/route"), StatusCode::NOT_FOUND),
+        ] {
+            let label = format!(
+                "{} {} {:?}",
+                request.method(),
+                request.uri(),
+                request.headers().get(header::RANGE)
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{label}");
+            for (name, value) in SECURITY_HEADERS {
+                assert_eq!(
+                    response.headers().get(name).map(|v| v.to_str().unwrap()),
+                    Some(value),
+                    "{name} on {label}"
+                );
+            }
+        }
     }
 
     // The blanket outer layer must not clobber the routes that set their own
