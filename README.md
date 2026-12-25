@@ -32,7 +32,10 @@ curl --upload-file ./hello.txt "http://localhost:3000/?expires=1h"
 curl --upload-file ./hello.txt "http://localhost:3000/?name=hello.txt"
 curl -H "Accept: text/plain" --upload-file ./hello.txt http://localhost:3000/hello.txt
 curl --upload-file ./hello.txt "http://localhost:3000/hello.txt?output=plain"
+tar c ./photos | curl --upload-file - http://localhost:3000/photos.tar
 ```
+
+Piped uploads (`--upload-file -`) stream without a `Content-Length`; `MAX_FILE_SIZE` and `MAX_TOTAL_STORAGE` are then enforced on the bytes as they arrive, and an upload that crosses either limit is cut off with 413 or 507 and nothing is kept.
 
 Responses are JSON (pretty-printed) by default. Use `Accept: text/plain` or `output=plain` for the share URL followed by `sha256:<hex>` on the next line.
 
@@ -84,8 +87,8 @@ Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, co
 
 Every upload gets its own secret delete token, returned as `delete_token`/`delete_url` and shown in the web UI. Either:
 
-- Open the `delete_url` in a browser and confirm on the page, or
-- `curl -X DELETE "http://localhost:3000/{code}?token=<delete_token>"`
+- Open the `delete_url` in a browser and confirm on the page (opening it never deletes on its own, so link previews are safe), or
+- `curl -X DELETE "$delete_url"` (`DELETE /{code}?token=<delete_token>` works too)
 
 Deleting removes the file and its metadata immediately. A second delete returns 404. Uploads created before this feature have no delete token and can only expire.
 
