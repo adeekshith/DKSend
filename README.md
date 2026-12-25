@@ -79,7 +79,7 @@ The web UI has a **File / Text** toggle. Switch to **Text**, paste or type into 
 ## Download
 
 - Web page: `GET /{code}/{filename}` — shows filename, size, expiry, a QR code of the share link (handy for phone-to-laptop transfers), and the SHA-256 hash with a copy button so recipients can verify with `shasum -a 256 file`. The upload result panel shows the same QR code.
-- Raw file: `GET /raw/{code}/{filename}` — responses carry the exact `Content-Length`, so browsers and `curl` show real download progress.
+- Raw file: `GET /raw/{code}/{filename}` — responses carry the exact `Content-Length`, so browsers and `curl` show real download progress, and honour `Range`, so an interrupted download resumes where it stopped: re-run `curl -fL -C - -o <file> <url>`, or use a browser's resume. `Content-Disposition` carries the real filename: browsers save it exactly, and `curl -fLOJ <url>` saves an ASCII-safe version of it (curl won't combine `-J` with `-C -`, hence `-o` for resuming).
 
 Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, configs, `.log`/`.csv` files) render inline on the download page with a copy button, so recipients can read them without downloading. Larger or binary files keep the download-only view.
 
