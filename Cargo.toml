@@ -8,6 +8,7 @@ rust-version = "1.100"
 anyhow = "1"
 askama = "0.16"
 axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 http-body-util = "0.1"
@@ -23,6 +24,8 @@ urlencoding = "2"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+# Validates real responses against openapi.json; no remote $refs to fetch
+jsonschema = { version = "0.67", default-features = false }
 
 # Smaller binary (= smaller resident page cache) at no runtime cost.
 # opt-level stays at the default 3 and unwinding stays on so a panicking

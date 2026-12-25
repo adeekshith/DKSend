@@ -6,6 +6,7 @@ use axum::{
     routing::{get, get_service, post},
     Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use rand::{distr::Alphanumeric, RngExt};
@@ -101,7 +102,10 @@ fn log_access(config: &AppConfig, event: &str, fields: &[(&str, &str)]) {
     if !config.access_log {
         return;
     }
-    eprintln!("{}", access_log_line(event, fields));
+    let line = access_log_line(event, fields);
+    #[cfg(test)]
+    api_tests::LOGGED.with_borrow_mut(|lines| lines.push(line.clone()));
+    eprintln!("{line}");
 }
 
 struct Bucket {
@@ -257,10 +261,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientAddr {
     }
 }
 
-#[derive(Clone)]
-#[derive(Debug, Serialize)]
-struct UploadResponse {
-    success: bool,
+// An upload's metadata. GET /{code} sends it to JSON clients and the upload
+// reply embeds it, so the two always share field names.
+#[derive(Clone, Debug, Serialize)]
+struct FileInfo {
     code: String,
     filename: String,
     size_bytes: u64,
@@ -269,6 +273,30 @@ struct UploadResponse {
     expires_in_seconds: i64,
     download_page_url: String,
     raw_download_url: String,
+}
+
+impl FileInfo {
+    fn new(record: &UploadRecord, base_url: &str, now: DateTime<Utc>) -> FileInfo {
+        let encoded_filename = urlencoding::encode(&record.original_filename);
+        FileInfo {
+            code: record.code.clone(),
+            filename: record.original_filename.clone(),
+            size_bytes: record.size_bytes,
+            sha256: record.sha256_hex.clone(),
+            expires_at: record.expires_at.to_rfc3339(),
+            expires_in_seconds: (record.expires_at - now).num_seconds(),
+            download_page_url: format!("{base_url}/{}", record.code),
+            raw_download_url: format!("{base_url}/raw/{}/{encoded_filename}", record.code),
+        }
+    }
+}
+
+#[derive(Clone)]
+#[derive(Debug, Serialize)]
+struct UploadResponse {
+    success: bool,
+    #[serde(flatten)]
+    file: FileInfo,
     delete_token: String,
     delete_url: String,
     warning: Option<String>,
@@ -462,6 +490,7 @@ fn build_router(state: AppState) -> Router {
         .nest_service("/static", static_service)
         .route("/raw/{code}", get(raw_download_code))
         .route("/raw/{code}/{filename}", get(raw_download_named))
+        .route("/openapi.json", get(openapi_spec))
         .route("/admin", get(admin_page).post(admin_list_action))
         .route("/admin/delete/{code}", post(admin_delete_action))
         // GET only renders the confirm page, so link prefetchers can't delete;
@@ -479,6 +508,8 @@ fn build_router(state: AppState) -> Router {
                 .delete(delete_api),
         )
         .route("/{code}/{filename}", get(download_page_named))
+        .fallback(unrouted_path)
+        .method_not_allowed_fallback(unrouted_method)
         .with_state(state)
         // Pages are never cacheable: they carry expiry countdowns and, on the
         // delete-confirm and admin pages, a token. Inner layers have already
@@ -611,21 +642,19 @@ fn upload_authorized(headers: &HeaderMap, config: &AppConfig) -> bool {
     {
         return constant_time_eq(token.trim().as_bytes(), expected.as_bytes());
     }
-    let Some(provided) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            let trimmed = value.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                Some(trimmed[7..].trim())
-            } else {
-                None
-            }
-        })
-    else {
+    let Some(provided) = bearer_token(headers) else {
         return false;
     };
     constant_time_eq(provided.as_bytes(), expected.as_bytes())
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("bearer ") {
+        Some(value[7..].trim())
+    } else {
+        None
+    }
 }
 
 async fn upload_handler(
@@ -917,34 +946,43 @@ async fn handle_upload(
     );
 
     let base_url = resolve_base_url(&state.config, &headers);
-    let encoded_filename = urlencoding::encode(&filename);
-    let download_page_url = format!("{base_url}/{code}");
-    let raw_download_url = format!("{base_url}/raw/{code}/{encoded_filename}");
     let delete_url = format!("{base_url}/delete/{code}?token={delete_token}");
-
-    let response = UploadResponse {
-        success: true,
+    let record = UploadRecord {
         code,
-        filename,
+        original_filename: filename,
         size_bytes: size_written,
-        sha256: sha256_hex.clone(),
-        expires_at: expires_at.to_rfc3339(),
-        expires_in_seconds: (expires_at - now).num_seconds(),
-        download_page_url: download_page_url.clone(),
-        raw_download_url,
+        sha256_hex,
+        created_at: now,
+        expires_at,
         delete_token,
-        delete_url: delete_url.clone(),
-        warning,
     };
+    let file = FileInfo::new(&record, &base_url, now);
+    let download_page_url = file.download_page_url.clone();
 
-    match response_mode {
-        UploadResponseMode::Json => json_response(StatusCode::CREATED, &response),
+    let mut response = match response_mode {
+        UploadResponseMode::Json => json_response(
+            StatusCode::CREATED,
+            &UploadResponse {
+                success: true,
+                file,
+                delete_token: record.delete_token,
+                delete_url,
+                warning,
+            },
+        ),
         UploadResponseMode::Plain => (
             StatusCode::CREATED,
-            format!("{download_page_url}\nsha256:{sha256_hex}\ndelete:{delete_url}\n"),
+            format!(
+                "{download_page_url}\nsha256:{}\ndelete:{delete_url}\n",
+                record.sha256_hex
+            ),
         )
             .into_response(),
+    };
+    if let Ok(location) = header::HeaderValue::from_str(&download_page_url) {
+        response.headers_mut().insert(header::LOCATION, location);
     }
+    response
 }
 
 async fn upload_page(State(state): State<AppState>, headers: HeaderMap) -> Html<String> {
@@ -968,6 +1006,39 @@ async fn healthz(State(state): State<AppState>) -> Response {
         )
             .into_response(),
     }
+}
+
+// Hand-written; api_tests.rs holds it to the routes and to real responses
+const OPENAPI_SPEC: &str = include_str!("openapi.json");
+
+async fn openapi_spec() -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], OPENAPI_SPEC).into_response()
+}
+
+// Paths and methods no route takes: the API's JSON error for clients that
+// prefer it, axum's bodiless 404 or 405 for everyone else
+async fn unrouted_path(headers: HeaderMap) -> Response {
+    negotiated_error(
+        prefers_json(&headers),
+        StatusCode::NOT_FOUND,
+        "NOT_FOUND",
+        "No such endpoint.",
+        bodiless,
+    )
+}
+
+async fn unrouted_method(headers: HeaderMap) -> Response {
+    negotiated_error(
+        prefers_json(&headers),
+        StatusCode::METHOD_NOT_ALLOWED,
+        "METHOD_NOT_ALLOWED",
+        "This endpoint does not take that method.",
+        bodiless,
+    )
+}
+
+fn bodiless(status: StatusCode, _message: &str) -> Response {
+    status.into_response()
 }
 
 async fn download_page_code(
@@ -996,14 +1067,18 @@ async fn download_page(
     filename: Option<String>,
 ) -> Response {
     let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let json = prefers_json(&headers);
+    let html = |status, message: &str| html_error(status, message, &state.config);
 
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
             log_access(&state.config, "page", &[("ip", &client), ("status", "429")]);
-            return rate_limited(html_error(
+            return rate_limited(negotiated_error(
+                json,
                 StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
                 "Too many requests. Try again shortly.",
-                &state.config,
+                html,
             ));
         }
     }
@@ -1016,17 +1091,21 @@ async fn download_page(
                 "page",
                 &[("ip", &client), ("status", "404"), ("code", &code)],
             );
-            return html_error(
+            return negotiated_error(
+                json,
                 StatusCode::NOT_FOUND,
+                "NOT_FOUND",
                 "This file does not exist.",
-                &state.config,
+                html,
             )
         }
         Err(_) => {
-            return html_error(
+            return negotiated_error(
+                json,
                 StatusCode::INTERNAL_SERVER_ERROR,
+                "SERVER_ERROR",
                 "Something went wrong while loading this file.",
-                &state.config,
+                html,
             )
         }
     };
@@ -1037,16 +1116,28 @@ async fn download_page(
             "page",
             &[("ip", &client), ("status", "410"), ("code", &code)],
         );
-        return html_error(
+        return negotiated_error(
+            json,
             StatusCode::GONE,
+            "EXPIRED",
             "This file does not exist or is no longer available.",
-            &state.config,
+            html,
         );
+    }
+
+    let base_url = resolve_base_url(&state.config, &headers);
+    // The filename in the URL is cosmetic, so JSON clients get no redirect
+    if json {
+        log_access(
+            &state.config,
+            "page",
+            &[("ip", &client), ("status", "200"), ("code", &code)],
+        );
+        return json_response(StatusCode::OK, &FileInfo::new(&record, &base_url, Utc::now()));
     }
 
     let canonical_filename = record.original_filename.clone();
     let encoded = urlencoding::encode(&canonical_filename);
-    let base_url = resolve_base_url(&state.config, &headers);
     let canonical_url = format!("{base_url}/{code}/{encoded}");
 
     if filename.as_deref() != Some(&canonical_filename) {
@@ -1104,28 +1195,41 @@ async fn raw_download(
     code: String,
 ) -> Response {
     let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let json = prefers_json(&headers);
+    let not_found = || {
+        log_access(
+            &state.config,
+            "download",
+            &[("ip", &client), ("status", "404"), ("code", &code)],
+        );
+        negotiated_error(json, StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", plain_error)
+    };
 
     if let Some(limiter) = &state.lookup_limiter {
         if !limiter.allow(&client) {
             log_access(&state.config, "download", &[("ip", &client), ("status", "429")]);
-            return rate_limited(plain_error(
+            return rate_limited(negotiated_error(
+                json,
                 StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
                 "Too many requests. Try again shortly.",
+                plain_error,
             ));
         }
     }
 
     let record = match fetch_upload(&state.pool, &code).await {
         Ok(Some(record)) => record,
-        Ok(None) => {
-            log_access(
-                &state.config,
-                "download",
-                &[("ip", &client), ("status", "404"), ("code", &code)],
-            );
-            return plain_error(StatusCode::NOT_FOUND, "Not found.");
+        Ok(None) => return not_found(),
+        Err(_) => {
+            return negotiated_error(
+                json,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SERVER_ERROR",
+                "Server error.",
+                plain_error,
+            )
         }
-        Err(_) => return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "Server error."),
     };
 
     if record.expires_at <= Utc::now() {
@@ -1134,19 +1238,38 @@ async fn raw_download(
             "download",
             &[("ip", &client), ("status", "410"), ("code", &code)],
         );
-        return plain_error(StatusCode::GONE, "This file does not exist or is no longer available.");
+        return negotiated_error(
+            json,
+            StatusCode::GONE,
+            "EXPIRED",
+            "This file does not exist or is no longer available.",
+            plain_error,
+        );
     }
 
     // ServeFile answers Range, HEAD and conditional requests, so an interrupted
     // download resumes (curl -C -, a browser's resume) instead of restarting.
+    let validators = HashValidators::from_sha256_hex(&record.sha256_hex);
     let file_path = upload_file_path(&state.config, &record.code);
-    let serve = |headers: HeaderMap| {
+    let serve = async |headers: HeaderMap| {
         let mut request = Request::new(Body::empty());
         *request.method_mut() = method.clone();
         *request.headers_mut() = headers;
-        ServeFile::new(&file_path).try_call(request)
+        let mut served = ServeFile::new(&file_path).try_call(request).await;
+        if let (Ok(response), Some(validators)) = (&mut served, &validators) {
+            validators.apply(response.headers_mut());
+        }
+        served.map(|response| response.map(Body::new))
     };
-    let mut served = serve(headers.clone()).await;
+    let decided = validators.as_ref().and_then(|validators| {
+        let mut response = validators.decide_preconditions(&mut headers)?.into_response();
+        validators.apply(response.headers_mut());
+        Some(response)
+    });
+    let mut served = match decided {
+        Some(response) => Ok(response),
+        None => serve(headers.clone()).await,
+    };
     // tower-http ignores If-Range. Honour it (RFC 9110 §13.1.5) so a resume
     // validated against another file, such as a code reissued after expiry,
     // gets the whole new file instead of its tail spliced onto the old one.
@@ -1164,22 +1287,38 @@ async fn raw_download(
         served = serve(headers).await;
     }
     let mut response = match served {
-        Ok(response) if response.status() != StatusCode::NOT_FOUND => response.map(Body::new),
-        _ => {
-            log_access(
-                &state.config,
-                "download",
-                &[("ip", &client), ("status", "404"), ("code", &code)],
-            );
-            return plain_error(StatusCode::NOT_FOUND, "Not found.");
-        }
+        Ok(response) if response.status() != StatusCode::NOT_FOUND => response,
+        _ => return not_found(),
     };
 
+    let status = response.status();
     log_access(
         &state.config,
         "download",
-        &[("ip", &client), ("status", response.status().as_str()), ("code", &code)],
+        &[("ip", &client), ("status", status.as_str()), ("code", &code)],
     );
+    // Everyone else keeps ServeFile's bodiless 412 and 416
+    match status {
+        StatusCode::PRECONDITION_FAILED if json => {
+            return json_error(
+                StatusCode::PRECONDITION_FAILED,
+                "PRECONDITION_FAILED",
+                "The file does not match the request's preconditions.",
+            );
+        }
+        StatusCode::RANGE_NOT_SATISFIABLE if json => {
+            let mut error = json_error(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "RANGE_NOT_SATISFIABLE",
+                "The range starts past the end of the file.",
+            );
+            if let Some(range) = response.headers_mut().remove(header::CONTENT_RANGE) {
+                error.headers_mut().insert(header::CONTENT_RANGE, range);
+            }
+            return error;
+        }
+        _ => {}
+    }
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -1195,6 +1334,69 @@ async fn raw_download(
     );
 
     response
+}
+
+const REPR_DIGEST: header::HeaderName = header::HeaderName::from_static("repr-digest");
+
+// The SHA-256 taken at upload, as a strong ETag and an RFC 9530 Repr-Digest.
+// Rows from before hashes were stored have none and keep ServeFile's ETag.
+struct HashValidators {
+    etag: header::HeaderValue,
+    repr_digest: header::HeaderValue,
+}
+
+impl HashValidators {
+    fn from_sha256_hex(hex: &str) -> Option<HashValidators> {
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let digest = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .ok()?;
+        Some(HashValidators {
+            etag: header::HeaderValue::from_str(&format!("\"{hex}\"")).ok()?,
+            repr_digest: header::HeaderValue::from_str(&format!("sha-256=:{}:", BASE64.encode(digest)))
+                .ok()?,
+        })
+    }
+
+    fn apply(&self, headers: &mut HeaderMap) {
+        headers.insert(header::ETAG, self.etag.clone());
+        headers.insert(REPR_DIGEST, self.repr_digest.clone());
+    }
+
+    // ServeFile compares If-Match and If-None-Match with its own mtime ETag,
+    // so they are decided here and removed, along with the date check each
+    // one overrides (RFC 9110 §13.2.2). Returns the status a client's
+    // precondition settles the request with, if it does.
+    fn decide_preconditions(&self, headers: &mut HeaderMap) -> Option<StatusCode> {
+        if let Some(if_match) = headers.remove(header::IF_MATCH) {
+            headers.remove(header::IF_UNMODIFIED_SINCE);
+            if !self.listed_in(&if_match, false) {
+                return Some(StatusCode::PRECONDITION_FAILED);
+            }
+        }
+        if let Some(if_none_match) = headers.remove(header::IF_NONE_MATCH) {
+            headers.remove(header::IF_MODIFIED_SINCE);
+            if self.listed_in(&if_none_match, true) {
+                return Some(StatusCode::NOT_MODIFIED);
+            }
+        }
+        None
+    }
+
+    // "*", or this ETag among the listed ones. If-None-Match compares weakly,
+    // so there it also matches with W/ in front (RFC 9110 §8.8.3.2).
+    fn listed_in(&self, list: &header::HeaderValue, weak: bool) -> bool {
+        let list = list.to_str().unwrap_or_default();
+        list.trim() == "*"
+            || list.split(',').map(str::trim).any(|tag| {
+                let tag = if weak { tag.strip_prefix("W/").unwrap_or(tag) } else { tag };
+                tag.as_bytes() == self.etag.as_bytes()
+            })
+    }
 }
 
 // RFC 6266: a quoted ASCII fallback for clients that only read filename=
@@ -1260,6 +1462,18 @@ async fn perform_delete(
     Ok(DeleteOutcome::Deleted)
 }
 
+// ?token=, or else an Authorization: Bearer header, which keeps the token out
+// of URLs and proxy logs. A non-empty ?token= wins, so a delete_url still
+// works behind a proxy that adds a bearer token of its own.
+fn delete_token<'a>(params: &'a DeleteQuery, headers: &'a HeaderMap) -> &'a str {
+    params
+        .token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .or_else(|| bearer_token(headers))
+        .unwrap_or_default()
+}
+
 // Maps a delete attempt to (http status label, outcome label) for the access log
 fn delete_outcome_parts(outcome: &Result<DeleteOutcome, anyhow::Error>) -> (&'static str, &'static str) {
     match outcome {
@@ -1277,8 +1491,7 @@ async fn delete_api(
     Path(code): Path<String>,
     Query(params): Query<DeleteQuery>,
 ) -> Response {
-    let token = params.token.unwrap_or_default();
-    let outcome = perform_delete(&state, &code, &token).await;
+    let outcome = perform_delete(&state, &code, delete_token(&params, &headers)).await;
     let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
@@ -1742,6 +1955,64 @@ fn html_error(status: StatusCode, message: &str, config: &AppConfig) -> Response
     (status, Html(page)).into_response()
 }
 
+// The API's JSON error for a client that prefers JSON; anyone else gets the
+// endpoint's usual plain-text or HTML error.
+fn negotiated_error(
+    json: bool,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    usual: impl FnOnce(StatusCode, &str) -> Response,
+) -> Response {
+    if json {
+        json_error(status, code, message)
+    } else {
+        usual(status, message)
+    }
+}
+
+// Whether the client ranks application/json above text/html. curl's */* ranks
+// them level and browsers rank HTML first, so both keep text and HTML.
+fn prefers_json(headers: &HeaderMap) -> bool {
+    let json = accept_rank(headers, "application", "json");
+    json.0 > 0.0 && json > accept_rank(headers, "text", "html")
+}
+
+// (q, specificity) of the Accept range that governs a media type: the most
+// specific match sets its q (RFC 9110 §12.5.1). Specificity breaks a tie in q,
+// so naming application/json beats reaching text/html only through */*.
+fn accept_rank(headers: &HeaderMap, kind: &str, subtype: &str) -> (f32, u8) {
+    let mut rank = None;
+    let ranges = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','));
+    for range in ranges {
+        let range = range.to_ascii_lowercase();
+        let mut params = range.split(';');
+        let Some((range_kind, range_subtype)) = params.next().and_then(|media| media.trim().split_once('/'))
+        else {
+            continue;
+        };
+        let specificity = match (range_kind, range_subtype) {
+            (k, s) if k == kind && s == subtype => 2,
+            (k, "*") if k == kind => 1,
+            ("*", "*") => 0,
+            _ => continue,
+        };
+        if rank.is_some_and(|(_, best)| best >= specificity) {
+            continue;
+        }
+        let q = params
+            .find_map(|param| param.trim().strip_prefix("q="))
+            .and_then(|q| q.trim().parse().ok())
+            .unwrap_or(1.0);
+        rank = Some((q, specificity));
+    }
+    rank.unwrap_or((0.0, 0))
+}
+
 fn parse_duration(input: &str) -> Result<Duration, anyhow::Error> {
     // Split off the last char, not the last byte: ?expires= is user input and
     // a multi-byte final char would panic split_at.
@@ -2178,6 +2449,9 @@ fn render_download_page(
 }
 
 #[cfg(test)]
+mod api_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
@@ -2185,7 +2459,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn test_state(tmp: &std::path::Path) -> AppState {
+    pub(super) async fn test_state(tmp: &std::path::Path) -> AppState {
         let data_dir = tmp.join("data");
         tokio::fs::create_dir_all(data_dir.join("files")).await.unwrap();
         let db_path = data_dir.join("uploads.db");
@@ -2235,7 +2509,7 @@ mod tests {
         }
     }
 
-    fn test_app(state: AppState) -> Router {
+    pub(super) fn test_app(state: AppState) -> Router {
         build_router(state)
     }
 
@@ -2868,7 +3142,7 @@ mod tests {
         assert_eq!(body.as_ref(), content.as_bytes());
     }
 
-    fn raw_request(code: &str, method: Method, headers: &[(header::HeaderName, &str)]) -> Request<Body> {
+    pub(super) fn raw_request(code: &str, method: Method, headers: &[(header::HeaderName, &str)]) -> Request<Body> {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/raw/{code}/victim.txt"));
@@ -3231,7 +3505,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
     }
 
-    async fn upload_for_delete(state: &AppState) -> (String, String) {
+    pub(super) async fn upload_for_delete(state: &AppState) -> (String, String) {
         let body = "delete me";
         let response = test_app(state.clone())
             .oneshot(

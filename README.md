@@ -88,9 +88,24 @@ Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, co
 Every upload gets its own secret delete token, returned as `delete_token`/`delete_url` and shown in the web UI. Either:
 
 - Open the `delete_url` in a browser and confirm on the page (opening it never deletes on its own, so link previews are safe), or
-- `curl -X DELETE "$delete_url"` (`DELETE /{code}?token=<delete_token>` works too)
+- `curl -X DELETE "$delete_url"` (`DELETE /{code}?token=<delete_token>` works too), or
+- `curl -X DELETE -H "Authorization: Bearer $delete_token" http://localhost:3000/{code}`, which keeps the token out of URLs and proxy logs. If a request sends both, a non-empty `?token=` is used and the header is ignored, so a `delete_url` keeps working behind a proxy that adds its own bearer token.
 
 Deleting removes the file and its metadata immediately. A second delete returns 404. Uploads created before this feature have no delete token and can only expire.
+
+## API
+
+The HTTP API is described in OpenAPI 3.1 at `GET /openapi.json` (source: [src/openapi.json](src/openapi.json)). A contract test checks every route and real responses against it, so it stays accurate.
+
+- File info as JSON: `GET /{code}` with `Accept: application/json` returns the upload's metadata, using the upload reply's field names without `success`, `delete_token`, `delete_url` and `warning`. Unknown codes get 404 and expired uploads 410, both as JSON errors. Browsers still get the download page.
+
+  ```bash
+  curl -H "Accept: application/json" http://localhost:3000/abc123
+  ```
+
+- Errors: a client that prefers `application/json` over `text/html` gets errors from raw downloads, download pages and unknown paths in the same shape as upload errors, `{"success": false, "error": {"code": "...", "message": "..."}}`. curl's default `Accept: */*` and browsers keep plain-text errors on raw downloads and HTML error pages. Uploads keep their own rule: JSON unless `Accept: text/plain` or `?output=plain`.
+- The upload's 201 reply carries `Location: <download_page_url>`.
+- Raw downloads send the stored SHA-256 as a strong `ETag: "<hex>"` and as `Repr-Digest: sha-256=:<base64>:` (RFC 9530, whole-file digest even on partial responses). `If-Range` resumes, `If-None-Match` (304) and `If-Match` (412) are checked against it.
 
 ## Admin
 
