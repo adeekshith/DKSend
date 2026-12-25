@@ -147,7 +147,7 @@
           "304": { "$ref": "#/components/responses/NotModified" },
           "404": { "$ref": "#/components/responses/DownloadError", "description": "`NOT_FOUND`: no upload has this code, or its file is gone." },
           "410": { "$ref": "#/components/responses/DownloadError", "description": "`EXPIRED`: the upload has expired." },
-          "412": { "$ref": "#/components/responses/DownloadError", "description": "`PRECONDITION_FAILED`: `If-Match` (or `If-Unmodified-Since`) does not match the file." },
+          "412": { "$ref": "#/components/responses/PreconditionFailed" },
           "416": { "$ref": "#/components/responses/RangeNotSatisfiable" },
           "429": { "$ref": "#/components/responses/DownloadRateLimited" },
           "500": { "$ref": "#/components/responses/DownloadError", "description": "`SERVER_ERROR`." }
@@ -174,7 +174,7 @@
           "304": { "$ref": "#/components/responses/NotModified" },
           "404": { "$ref": "#/components/responses/DownloadError", "description": "`NOT_FOUND`: no upload has this code, or its file is gone." },
           "410": { "$ref": "#/components/responses/DownloadError", "description": "`EXPIRED`: the upload has expired." },
-          "412": { "$ref": "#/components/responses/DownloadError", "description": "`PRECONDITION_FAILED`: `If-Match` (or `If-Unmodified-Since`) does not match the file." },
+          "412": { "$ref": "#/components/responses/PreconditionFailed" },
           "416": { "$ref": "#/components/responses/RangeNotSatisfiable" },
           "429": { "$ref": "#/components/responses/DownloadRateLimited" },
           "500": { "$ref": "#/components/responses/DownloadError", "description": "`SERVER_ERROR`." }
@@ -562,12 +562,19 @@
           "text/plain": { "schema": { "type": "string", "minLength": 1 } }
         }
       },
+      "PreconditionFailed": {
+        "description": "`PRECONDITION_FAILED`: `If-Match` (or `If-Unmodified-Since`) does not match the file. JSON for JSON clients; everyone else gets an empty body.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "application/octet-stream": { "schema": { "type": "string", "maxLength": 0 } }
+        }
+      },
       "RangeNotSatisfiable": {
-        "description": "`RANGE_NOT_SATISFIABLE`: the range starts past the end of the file, as when resuming a download that already finished.",
+        "description": "`RANGE_NOT_SATISFIABLE`: the range starts past the end of the file, as when resuming a download that already finished. JSON for JSON clients; everyone else gets an empty body, which `curl -C -` reads as already complete.",
         "headers": { "Content-Range": { "$ref": "#/components/headers/UnsatisfiedRange" } },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
-          "text/plain": { "schema": { "type": "string", "minLength": 1 } }
+          "application/octet-stream": { "schema": { "type": "string", "maxLength": 0 } }
         }
       },
       "Deleted": {

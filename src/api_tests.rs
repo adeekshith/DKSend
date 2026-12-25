@@ -174,7 +174,7 @@ async fn rate_limited_lookups_are_json_for_json_clients_only() {
 }
 
 #[tokio::test]
-async fn unsatisfiable_ranges_are_errors_in_the_negotiated_format() {
+async fn unsatisfiable_ranges_are_json_for_json_clients_only() {
     let tmp = tempfile::tempdir().unwrap();
     let state = test_state(tmp.path()).await;
     let (code, _) = upload_for_delete(&state).await;
@@ -186,7 +186,8 @@ async fn unsatisfiable_ranges_are_errors_in_the_negotiated_format() {
     assert_eq!(reply.header(header::CONTENT_RANGE), Some("bytes */9"));
 
     let reply = send(&app, raw_request(&code, Method::GET, &past_the_end[..1])).await;
-    reply.assert_not_json_error(StatusCode::RANGE_NOT_SATISFIABLE, Some("text/plain"));
+    assert_eq!(reply.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(reply.body.is_empty(), "curl's resume keeps the bodiless 416");
     assert_eq!(reply.header(header::CONTENT_RANGE), Some("bytes */9"));
 }
 
@@ -427,13 +428,13 @@ async fn conditional_downloads_compare_against_the_hash_etag() {
     ] {
         let reply = send(&app, raw_request(&code, Method::GET, &headers)).await;
         assert_eq!(reply.status, status, "{headers:?}");
-        match status {
-            StatusCode::NOT_MODIFIED => {
-                assert_eq!(reply.header(header::ETAG), Some(etag.as_str()));
-                assert!(reply.body.is_empty());
-            }
-            StatusCode::OK => assert_eq!(reply.body.as_ref(), b"delete me"),
-            _ => assert!(!reply.body.is_empty()),
+        if status == StatusCode::OK {
+            assert_eq!(reply.body.as_ref(), b"delete me");
+        } else {
+            assert!(reply.body.is_empty(), "{headers:?}");
+        }
+        if status == StatusCode::NOT_MODIFIED {
+            assert_eq!(reply.header(header::ETAG), Some(etag.as_str()));
         }
     }
 }

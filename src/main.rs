@@ -1297,23 +1297,20 @@ async fn raw_download(
         "download",
         &[("ip", &client), ("status", status.as_str()), ("code", &code)],
     );
+    // Everyone else keeps ServeFile's bodiless 412 and 416
     match status {
-        StatusCode::PRECONDITION_FAILED => {
-            return negotiated_error(
-                json,
+        StatusCode::PRECONDITION_FAILED if json => {
+            return json_error(
                 StatusCode::PRECONDITION_FAILED,
                 "PRECONDITION_FAILED",
                 "The file does not match the request's preconditions.",
-                plain_error,
             );
         }
-        StatusCode::RANGE_NOT_SATISFIABLE => {
-            let mut error = negotiated_error(
-                json,
+        StatusCode::RANGE_NOT_SATISFIABLE if json => {
+            let mut error = json_error(
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 "RANGE_NOT_SATISFIABLE",
                 "The range starts past the end of the file.",
-                plain_error,
             );
             if let Some(range) = response.headers_mut().remove(header::CONTENT_RANGE) {
                 error.headers_mut().insert(header::CONTENT_RANGE, range);
@@ -1323,16 +1320,14 @@ async fn raw_download(
         _ => {}
     }
     let headers = response.headers_mut();
-    if status.is_success() {
-        headers.insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/octet-stream"),
-        );
-        headers.insert(
-            header::CONTENT_DISPOSITION,
-            content_disposition(&record.original_filename),
-        );
-    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        content_disposition(&record.original_filename),
+    );
     headers.insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, max-age=0"),
