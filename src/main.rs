@@ -3618,6 +3618,7 @@ mod tests {
 
         for (request, status) in [
             (get("/"), StatusCode::OK),
+            (get(&format!("/{code}")), StatusCode::TEMPORARY_REDIRECT),
             (get(&format!("/{code}/victim.txt")), StatusCode::OK),
             (raw_request(&code, Method::GET, &[]), StatusCode::OK),
             // ServeFile builds these responses itself; the layers still apply.
