@@ -31,6 +31,10 @@ services:
       # Per-IP rate limits per minute (0 disables)
       # RATE_LIMIT_UPLOADS_PER_MIN: "20"
       # RATE_LIMIT_LOOKUPS_PER_MIN: "60"
+      # Reverse proxies allowed to name the client IP in X-Forwarded-For
+      # (IPs/CIDRs; 172.16.0.0/12 covers Docker's default networks).
+      # Unset, every client behind a proxy shares the proxy's rate limit.
+      # TRUSTED_PROXIES: 172.16.0.0/12
       # Per-request log lines on stderr (docker logs); 0 disables
       # ACCESS_LOG: "1"
       # Page heading and optional tagline
