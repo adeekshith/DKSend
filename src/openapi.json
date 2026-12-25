@@ -1,0 +1,607 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "DKSend",
+    "version": "1",
+    "summary": "Temporary file sharing over plain HTTP, built for curl.",
+    "description": "Upload a file with PUT, share the code, download it raw or look it up as JSON, and delete it with its delete token.\n\nContent negotiation: uploads answer in JSON unless the client asks for `text/plain` (an `Accept` header or `?output=plain`). Every other endpoint answers errors, and `GET /{code}` its file info, in JSON when the client prefers `application/json` over `text/html`: a higher q-value, or the same q-value with `application/json` named and `text/html` only matched by a wildcard. curl's default `Accept: */*` and browsers keep plain-text and HTML errors.\n\nErrors in JSON always have the shape of the `Error` schema."
+  },
+  "servers": [{ "url": "/", "description": "The server this document is served from." }],
+  "security": [],
+  "tags": [
+    { "name": "uploads", "description": "Store a file and get its share code, links and delete token." },
+    { "name": "files", "description": "Look up, download and delete an upload by its share code." },
+    { "name": "service", "description": "Health and this description." }
+  ],
+  "paths": {
+    "/": {
+      "put": {
+        "tags": ["uploads"],
+        "operationId": "uploadFile",
+        "summary": "Upload a file",
+        "description": "Equivalent to `curl --upload-file ./hello.txt http://host/`. Name the file with `?name=`, or use `PUT /{code}` with the filename as the path segment.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Name" },
+          { "$ref": "#/components/parameters/Expires" },
+          { "$ref": "#/components/parameters/Output" },
+          { "$ref": "#/components/parameters/Format" },
+          { "$ref": "#/components/parameters/ContentLength" }
+        ],
+        "security": [{}, { "uploadToken": [] }, { "uploadBearer": [] }],
+        "requestBody": { "$ref": "#/components/requestBodies/Upload" },
+        "responses": {
+          "201": { "$ref": "#/components/responses/Uploaded" },
+          "400": { "$ref": "#/components/responses/UploadError", "description": "`FILE_EMPTY`, `EXPIRY_INVALID` or `CONTENT_LENGTH_INVALID`." },
+          "401": { "$ref": "#/components/responses/UploadError", "description": "`UNAUTHORIZED`: the server has `UPLOAD_TOKEN` set and the request carried no valid token." },
+          "413": { "$ref": "#/components/responses/UploadError", "description": "`FILE_TOO_LARGE`: over `MAX_FILE_SIZE`. A chunked upload is cut off when it crosses the limit, and nothing is kept." },
+          "429": { "$ref": "#/components/responses/UploadRateLimited" },
+          "500": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_CHECK_FAILED`, `CODE_GENERATION_FAILED`, `FILE_STORE_FAILED`, `UPLOAD_STREAM_ERROR` or `DB_WRITE_FAILED`." },
+          "507": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_FULL`: the upload would cross `MAX_TOTAL_STORAGE`." }
+        }
+      }
+    },
+    "/{code}": {
+      "get": {
+        "tags": ["files"],
+        "operationId": "getFileInfo",
+        "summary": "Look up a file",
+        "description": "JSON clients get the file's metadata. Browsers and other clients are redirected to `/{code}/{filename}`, the download page.",
+        "parameters": [{ "$ref": "#/components/parameters/Code" }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/FileInfoJson" },
+          "307": { "$ref": "#/components/responses/CanonicalRedirect" },
+          "404": { "$ref": "#/components/responses/PageError", "description": "`NOT_FOUND`: no upload has this code." },
+          "410": { "$ref": "#/components/responses/PageError", "description": "`EXPIRED`: the upload has expired." },
+          "429": { "$ref": "#/components/responses/PageRateLimited" },
+          "500": { "$ref": "#/components/responses/PageError", "description": "`SERVER_ERROR`." }
+        }
+      },
+      "put": {
+        "tags": ["uploads"],
+        "operationId": "uploadNamedFile",
+        "summary": "Upload a file named by the path",
+        "description": "Equivalent to `curl --upload-file ./hello.txt http://host/hello.txt`. Here the path segment is the filename, not a share code; a non-empty `?name=` overrides it.",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "required": true,
+            "description": "The filename to store, e.g. `hello.txt`.",
+            "schema": { "type": "string" }
+          },
+          { "$ref": "#/components/parameters/Name" },
+          { "$ref": "#/components/parameters/Expires" },
+          { "$ref": "#/components/parameters/Output" },
+          { "$ref": "#/components/parameters/Format" },
+          { "$ref": "#/components/parameters/ContentLength" }
+        ],
+        "security": [{}, { "uploadToken": [] }, { "uploadBearer": [] }],
+        "requestBody": { "$ref": "#/components/requestBodies/Upload" },
+        "responses": {
+          "201": { "$ref": "#/components/responses/Uploaded" },
+          "400": { "$ref": "#/components/responses/UploadError", "description": "`FILE_EMPTY`, `EXPIRY_INVALID` or `CONTENT_LENGTH_INVALID`." },
+          "401": { "$ref": "#/components/responses/UploadError", "description": "`UNAUTHORIZED`: the server has `UPLOAD_TOKEN` set and the request carried no valid token." },
+          "413": { "$ref": "#/components/responses/UploadError", "description": "`FILE_TOO_LARGE`: over `MAX_FILE_SIZE`. A chunked upload is cut off when it crosses the limit, and nothing is kept." },
+          "429": { "$ref": "#/components/responses/UploadRateLimited" },
+          "500": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_CHECK_FAILED`, `CODE_GENERATION_FAILED`, `FILE_STORE_FAILED`, `UPLOAD_STREAM_ERROR` or `DB_WRITE_FAILED`." },
+          "507": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_FULL`: the upload would cross `MAX_TOTAL_STORAGE`." }
+        }
+      },
+      "delete": {
+        "tags": ["files"],
+        "operationId": "deleteFile",
+        "summary": "Delete a file",
+        "description": "Send the upload's `delete_token` as `?token=` or as `Authorization: Bearer <delete_token>`. The header keeps the token out of URLs and proxy logs. When both are sent, a non-empty `?token=` is used and the header is ignored.",
+        "parameters": [{ "$ref": "#/components/parameters/Code" }],
+        "security": [{ "deleteTokenQuery": [] }, { "deleteBearer": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Deleted" },
+          "403": { "$ref": "#/components/responses/DeleteError", "description": "`FORBIDDEN`: wrong or missing delete token, or an upload from before delete tokens existed." },
+          "404": { "$ref": "#/components/responses/DeleteError", "description": "`NOT_FOUND`: no upload has this code, or it was already deleted." },
+          "500": { "$ref": "#/components/responses/DeleteError", "description": "`SERVER_ERROR`." }
+        }
+      }
+    },
+    "/{code}/{filename}": {
+      "get": {
+        "tags": ["files"],
+        "operationId": "getFileInfoNamed",
+        "summary": "Look up a file, or show its download page",
+        "description": "JSON clients get the file's metadata whatever the filename segment says. Other clients get the HTML download page, after a redirect if the filename is not the stored one.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Code" },
+          { "$ref": "#/components/parameters/Filename" }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file's metadata, or its download page.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/FileInfo" } },
+              "text/html": { "schema": { "type": "string" } }
+            }
+          },
+          "307": { "$ref": "#/components/responses/CanonicalRedirect" },
+          "404": { "$ref": "#/components/responses/PageError", "description": "`NOT_FOUND`: no upload has this code." },
+          "410": { "$ref": "#/components/responses/PageError", "description": "`EXPIRED`: the upload has expired." },
+          "429": { "$ref": "#/components/responses/PageRateLimited" },
+          "500": { "$ref": "#/components/responses/PageError", "description": "`SERVER_ERROR`." }
+        }
+      }
+    },
+    "/raw/{code}": {
+      "get": {
+        "tags": ["files"],
+        "operationId": "downloadFile",
+        "summary": "Download a file",
+        "description": "The file's bytes. HEAD answers with the same headers and no body.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Code" },
+          { "$ref": "#/components/parameters/Range" },
+          { "$ref": "#/components/parameters/IfRange" },
+          { "$ref": "#/components/parameters/IfNoneMatch" },
+          { "$ref": "#/components/parameters/IfMatch" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Download" },
+          "206": { "$ref": "#/components/responses/PartialDownload" },
+          "304": { "$ref": "#/components/responses/NotModified" },
+          "404": { "$ref": "#/components/responses/DownloadError", "description": "`NOT_FOUND`: no upload has this code, or its file is gone." },
+          "410": { "$ref": "#/components/responses/DownloadError", "description": "`EXPIRED`: the upload has expired." },
+          "412": { "$ref": "#/components/responses/DownloadError", "description": "`PRECONDITION_FAILED`: `If-Match` (or `If-Unmodified-Since`) does not match the file." },
+          "416": { "$ref": "#/components/responses/RangeNotSatisfiable" },
+          "429": { "$ref": "#/components/responses/DownloadRateLimited" },
+          "500": { "$ref": "#/components/responses/DownloadError", "description": "`SERVER_ERROR`." }
+        }
+      }
+    },
+    "/raw/{code}/{filename}": {
+      "get": {
+        "tags": ["files"],
+        "operationId": "downloadFileNamed",
+        "summary": "Download a file under a filename",
+        "description": "Same as `GET /raw/{code}`; the filename segment is cosmetic, so `curl -O` saves a sensible name. HEAD answers with the same headers and no body.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Code" },
+          { "$ref": "#/components/parameters/Filename" },
+          { "$ref": "#/components/parameters/Range" },
+          { "$ref": "#/components/parameters/IfRange" },
+          { "$ref": "#/components/parameters/IfNoneMatch" },
+          { "$ref": "#/components/parameters/IfMatch" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Download" },
+          "206": { "$ref": "#/components/responses/PartialDownload" },
+          "304": { "$ref": "#/components/responses/NotModified" },
+          "404": { "$ref": "#/components/responses/DownloadError", "description": "`NOT_FOUND`: no upload has this code, or its file is gone." },
+          "410": { "$ref": "#/components/responses/DownloadError", "description": "`EXPIRED`: the upload has expired." },
+          "412": { "$ref": "#/components/responses/DownloadError", "description": "`PRECONDITION_FAILED`: `If-Match` (or `If-Unmodified-Since`) does not match the file." },
+          "416": { "$ref": "#/components/responses/RangeNotSatisfiable" },
+          "429": { "$ref": "#/components/responses/DownloadRateLimited" },
+          "500": { "$ref": "#/components/responses/DownloadError", "description": "`SERVER_ERROR`." }
+        }
+      }
+    },
+    "/delete/{code}": {
+      "delete": {
+        "tags": ["files"],
+        "operationId": "deleteFileByDeleteUrl",
+        "summary": "Delete a file through its delete_url",
+        "description": "`curl -X DELETE \"$delete_url\"`. Same rules as `DELETE /{code}`: `?token=` or `Authorization: Bearer <delete_token>`, and a non-empty `?token=` wins when both are sent. Opening the `delete_url` in a browser shows a confirmation page instead, which is not part of this API.",
+        "parameters": [{ "$ref": "#/components/parameters/Code" }],
+        "security": [{ "deleteTokenQuery": [] }, { "deleteBearer": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Deleted" },
+          "403": { "$ref": "#/components/responses/DeleteError", "description": "`FORBIDDEN`: wrong or missing delete token, or an upload from before delete tokens existed." },
+          "404": { "$ref": "#/components/responses/DeleteError", "description": "`NOT_FOUND`: no upload has this code, or it was already deleted." },
+          "500": { "$ref": "#/components/responses/DeleteError", "description": "`SERVER_ERROR`." }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": ["service"],
+        "operationId": "health",
+        "summary": "Health check",
+        "responses": {
+          "200": {
+            "description": "The server and its database are reachable.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          },
+          "503": {
+            "description": "The database is unreachable.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": ["service"],
+        "operationId": "openapi",
+        "summary": "This API description",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 document.",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "UploadResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "success", "code", "filename", "size_bytes", "sha256", "expires_at", "expires_in_seconds",
+          "download_page_url", "raw_download_url", "delete_token", "delete_url", "warning"
+        ],
+        "properties": {
+          "success": { "const": true },
+          "code": { "$ref": "#/components/schemas/ShareCode" },
+          "filename": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 1 },
+          "sha256": { "$ref": "#/components/schemas/Sha256" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "expires_in_seconds": { "type": "integer" },
+          "download_page_url": { "type": "string", "format": "uri", "description": "`<base>/<code>`; also sent as `Location`." },
+          "raw_download_url": { "type": "string", "format": "uri", "description": "`<base>/raw/<code>/<filename>`." },
+          "delete_token": { "type": "string", "pattern": "^[A-Za-z0-9]{32}$" },
+          "delete_url": { "type": "string", "format": "uri", "description": "`<base>/delete/<code>?token=<delete_token>`: send DELETE to it, or open it in a browser." },
+          "warning": { "type": ["string", "null"], "description": "Set when `expires` was clamped to the server's minimum or maximum." }
+        }
+      },
+      "FileInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "An upload's metadata: the fields of `UploadResponse` that are not secret or about the upload request.",
+        "required": [
+          "code", "filename", "size_bytes", "sha256", "expires_at", "expires_in_seconds",
+          "download_page_url", "raw_download_url"
+        ],
+        "properties": {
+          "code": { "$ref": "#/components/schemas/ShareCode" },
+          "filename": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$", "description": "Empty for uploads from versions that stored no hash." },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "expires_in_seconds": { "type": "integer" },
+          "download_page_url": { "type": "string", "format": "uri" },
+          "raw_download_url": { "type": "string", "format": "uri" }
+        }
+      },
+      "DeleteResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["success", "code"],
+        "properties": {
+          "success": { "const": true },
+          "code": { "$ref": "#/components/schemas/ShareCode" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "const": false },
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "$ref": "#/components/schemas/ErrorCode" },
+              "message": { "type": "string", "description": "For people; match on `code`." }
+            }
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "CODE_GENERATION_FAILED",
+          "CONTENT_LENGTH_INVALID",
+          "DB_WRITE_FAILED",
+          "EXPIRED",
+          "EXPIRY_INVALID",
+          "FILE_EMPTY",
+          "FILE_STORE_FAILED",
+          "FILE_TOO_LARGE",
+          "FORBIDDEN",
+          "METHOD_NOT_ALLOWED",
+          "NOT_FOUND",
+          "PRECONDITION_FAILED",
+          "RANGE_NOT_SATISFIABLE",
+          "RATE_LIMITED",
+          "SERVER_ERROR",
+          "STORAGE_CHECK_FAILED",
+          "STORAGE_FULL",
+          "UNAUTHORIZED",
+          "UPLOAD_STREAM_ERROR"
+        ],
+        "description": "Every code the server sends. `METHOD_NOT_ALLOWED` (405) and `NOT_FOUND` (404) also answer JSON clients on paths and methods outside this description."
+      },
+      "Health": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {
+          "status": { "enum": ["ok", "error"] }
+        }
+      },
+      "ShareCode": {
+        "type": "string",
+        "pattern": "^[a-z0-9]+$",
+        "description": "6 to 8 characters for new uploads; older uploads may have shorter codes."
+      },
+      "Sha256": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "Hex SHA-256 of the uploaded bytes."
+      }
+    },
+    "parameters": {
+      "Code": {
+        "name": "code",
+        "in": "path",
+        "required": true,
+        "description": "The share code.",
+        "schema": { "type": "string" }
+      },
+      "Filename": {
+        "name": "filename",
+        "in": "path",
+        "required": true,
+        "description": "Cosmetic: any value is accepted.",
+        "schema": { "type": "string" }
+      },
+      "Name": {
+        "name": "name",
+        "in": "query",
+        "description": "The filename to store. Defaults to the path segment of `PUT /{code}`, else `file`.",
+        "schema": { "type": "string" }
+      },
+      "Expires": {
+        "name": "expires",
+        "in": "query",
+        "description": "Lifetime in minutes, hours or days, e.g. `30m`, `1h`, `2d`. Defaults to `DEFAULT_EXPIRY`; values outside 5 minutes to `MAX_EXPIRY` are clamped and the reply's `warning` says so.",
+        "schema": { "type": "string", "pattern": "^\\d+[mhd]$" }
+      },
+      "Output": {
+        "name": "output",
+        "in": "query",
+        "description": "Reply format, overriding `Accept`: `plain` (or `text`) for the three-line text reply, `json` for JSON. Case-insensitive.",
+        "schema": { "type": "string", "enum": ["json", "plain", "text"] }
+      },
+      "Format": {
+        "name": "format",
+        "in": "query",
+        "deprecated": true,
+        "description": "Older spelling of `output`, read only when `output` is absent.",
+        "schema": { "type": "string", "enum": ["json", "plain", "text"] }
+      },
+      "ContentLength": {
+        "name": "Content-Length",
+        "in": "header",
+        "description": "Size of the body. Omit it and send `Transfer-Encoding: chunked` to stream an upload of unknown size (`curl --upload-file -`); size and storage limits are then enforced as the bytes arrive.",
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "Range": {
+        "name": "Range",
+        "in": "header",
+        "description": "One byte range, e.g. `bytes=1000-`, to resume a download (`curl -C -`). Multiple ranges are not supported.",
+        "schema": { "type": "string" }
+      },
+      "IfRange": {
+        "name": "If-Range",
+        "in": "header",
+        "description": "Serve the range only if the file still has this `ETag` (or `Last-Modified` date); otherwise send the whole file with 200.",
+        "schema": { "type": "string" }
+      },
+      "IfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "description": "Answer 304 with no body if the file still has one of these ETags (`curl --etag-compare`).",
+        "schema": { "type": "string" }
+      },
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "description": "Answer 412 unless the file has one of these ETags.",
+        "schema": { "type": "string" }
+      }
+    },
+    "requestBodies": {
+      "Upload": {
+        "required": true,
+        "description": "The file's bytes, unencoded. Any `Content-Type` is accepted and ignored.",
+        "content": { "application/octet-stream": {} }
+      }
+    },
+    "headers": {
+      "Location": {
+        "required": true,
+        "description": "The upload's `download_page_url`.",
+        "schema": { "type": "string", "format": "uri" }
+      },
+      "RedirectLocation": {
+        "required": true,
+        "description": "The download page under the stored filename.",
+        "schema": { "type": "string", "format": "uri" }
+      },
+      "RetryAfter": {
+        "required": true,
+        "description": "Seconds to wait before retrying.",
+        "schema": { "type": "string", "pattern": "^[0-9]+$" }
+      },
+      "ETag": {
+        "required": true,
+        "description": "Strong ETag: the upload's SHA-256 in hex, quoted. Uploads from versions that stored no hash get one derived from the file's size and modification time.",
+        "schema": { "type": "string", "pattern": "^\"[^\"]+\"$" }
+      },
+      "ReprDigest": {
+        "required": false,
+        "description": "RFC 9530 digest of the whole file, also on partial responses: base64 of the upload's SHA-256. Absent for uploads from versions that stored no hash.",
+        "schema": { "type": "string", "pattern": "^sha-256=:[A-Za-z0-9+/]{43}=:$" }
+      },
+      "ContentDisposition": {
+        "required": true,
+        "description": "`attachment` with an ASCII `filename` and the exact UTF-8 name in `filename*` (RFC 6266).",
+        "schema": { "type": "string", "pattern": "^attachment" }
+      },
+      "ContentRange": {
+        "required": true,
+        "description": "The range sent, e.g. `bytes 1000-1999/2000`.",
+        "schema": { "type": "string", "pattern": "^bytes [0-9]+-[0-9]+/[0-9]+$" }
+      },
+      "UnsatisfiedRange": {
+        "required": true,
+        "description": "The file's size, e.g. `bytes */2000`.",
+        "schema": { "type": "string", "pattern": "^bytes \\*/[0-9]+$" }
+      },
+      "AcceptRanges": {
+        "required": true,
+        "schema": { "const": "bytes" }
+      },
+      "LastModified": {
+        "required": true,
+        "description": "When the file was stored.",
+        "schema": { "type": "string" }
+      }
+    },
+    "responses": {
+      "Uploaded": {
+        "description": "Stored. JSON by default; with `Accept: text/plain` or `?output=plain`, three lines: the download page URL, `sha256:<hex>` and `delete:<delete_url>`.",
+        "headers": { "Location": { "$ref": "#/components/headers/Location" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/UploadResponse" } },
+          "text/plain": { "schema": { "type": "string", "pattern": "^\\S+\\nsha256:[0-9a-f]{64}\\ndelete:\\S+\\n$" } }
+        }
+      },
+      "UploadError": {
+        "description": "Upload rejected, in the reply format the upload asked for.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/plain": { "schema": { "type": "string", "minLength": 1 } }
+        }
+      },
+      "UploadRateLimited": {
+        "description": "`RATE_LIMITED`: over `RATE_LIMIT_UPLOADS_PER_MIN` for this client IP.",
+        "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/plain": { "schema": { "type": "string", "minLength": 1 } }
+        }
+      },
+      "FileInfoJson": {
+        "description": "The file's metadata.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FileInfo" } } }
+      },
+      "CanonicalRedirect": {
+        "description": "Not a JSON client: redirect to the download page under the stored filename.",
+        "headers": { "Location": { "$ref": "#/components/headers/RedirectLocation" } }
+      },
+      "PageError": {
+        "description": "JSON for JSON clients, an HTML error page for everyone else.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/html": { "schema": { "type": "string" } }
+        }
+      },
+      "PageRateLimited": {
+        "description": "`RATE_LIMITED`: over `RATE_LIMIT_LOOKUPS_PER_MIN` for this client IP, shared with raw downloads.",
+        "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/html": { "schema": { "type": "string" } }
+        }
+      },
+      "Download": {
+        "description": "The whole file.",
+        "headers": {
+          "ETag": { "$ref": "#/components/headers/ETag" },
+          "Repr-Digest": { "$ref": "#/components/headers/ReprDigest" },
+          "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
+          "Accept-Ranges": { "$ref": "#/components/headers/AcceptRanges" },
+          "Last-Modified": { "$ref": "#/components/headers/LastModified" }
+        },
+        "content": { "application/octet-stream": {} }
+      },
+      "PartialDownload": {
+        "description": "The requested range. `Repr-Digest` still covers the whole file.",
+        "headers": {
+          "Content-Range": { "$ref": "#/components/headers/ContentRange" },
+          "ETag": { "$ref": "#/components/headers/ETag" },
+          "Repr-Digest": { "$ref": "#/components/headers/ReprDigest" },
+          "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
+          "Accept-Ranges": { "$ref": "#/components/headers/AcceptRanges" },
+          "Last-Modified": { "$ref": "#/components/headers/LastModified" }
+        },
+        "content": { "application/octet-stream": {} }
+      },
+      "NotModified": {
+        "description": "`If-None-Match` named the file's current ETag.",
+        "headers": {
+          "ETag": { "$ref": "#/components/headers/ETag" },
+          "Repr-Digest": { "$ref": "#/components/headers/ReprDigest" }
+        }
+      },
+      "DownloadError": {
+        "description": "JSON for JSON clients, plain text for everyone else.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/plain": { "schema": { "type": "string", "minLength": 1 } }
+        }
+      },
+      "DownloadRateLimited": {
+        "description": "`RATE_LIMITED`: over `RATE_LIMIT_LOOKUPS_PER_MIN` for this client IP, shared with download pages.",
+        "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/plain": { "schema": { "type": "string", "minLength": 1 } }
+        }
+      },
+      "RangeNotSatisfiable": {
+        "description": "`RANGE_NOT_SATISFIABLE`: the range starts past the end of the file, as when resuming a download that already finished.",
+        "headers": { "Content-Range": { "$ref": "#/components/headers/UnsatisfiedRange" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/plain": { "schema": { "type": "string", "minLength": 1 } }
+        }
+      },
+      "Deleted": {
+        "description": "The file and its metadata are gone.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeleteResponse" } } }
+      },
+      "DeleteError": {
+        "description": "Not deleted. Delete errors are always JSON.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "securitySchemes": {
+      "uploadToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Upload-Token",
+        "description": "Required only when the server sets `UPLOAD_TOKEN`. The proxy-safe spelling: reverse-proxy auth middleware often consumes `Authorization`. Checked first when both headers are sent."
+      },
+      "uploadBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "`Authorization: Bearer <UPLOAD_TOKEN>`, the alternative to `X-Upload-Token`."
+      },
+      "deleteTokenQuery": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "token",
+        "description": "The upload's `delete_token`, as in its `delete_url`. Wins over the header when both are sent and it is non-empty."
+      },
+      "deleteBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "`Authorization: Bearer <delete_token>`. Keeps the token out of URLs and logs."
+      }
+    }
+  }
+}
