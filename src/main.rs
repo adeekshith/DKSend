@@ -3614,26 +3614,36 @@ mod tests {
         let state = test_state(tmp.path()).await;
         let (code, _) = upload_for_delete(&state).await;
         let app = test_app(state);
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
 
-        for uri in [
-            "/".to_string(),
-            format!("/{code}"),
-            format!("/raw/{code}/victim.txt"),
-            "/static/app.js".to_string(),
-            "/healthz".to_string(),
-            "/zzz999".to_string(),
-            "/no/such/route".to_string(),
+        for (request, status) in [
+            (get("/"), StatusCode::OK),
+            (get(&format!("/{code}")), StatusCode::OK),
+            (raw_request(&code, Method::GET, &[]), StatusCode::OK),
+            // ServeFile builds these responses itself; the layers still apply.
+            (
+                raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]),
+                StatusCode::PARTIAL_CONTENT,
+            ),
+            (raw_request(&code, Method::HEAD, &[]), StatusCode::OK),
+            (get("/static/app.js"), StatusCode::OK),
+            (get("/healthz"), StatusCode::OK),
+            (get("/zzz999"), StatusCode::NOT_FOUND),
+            (get("/no/such/route"), StatusCode::NOT_FOUND),
         ] {
-            let response = app
-                .clone()
-                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let label = format!(
+                "{} {} {:?}",
+                request.method(),
+                request.uri(),
+                request.headers().get(header::RANGE)
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{label}");
             for (name, value) in SECURITY_HEADERS {
                 assert_eq!(
                     response.headers().get(name).map(|v| v.to_str().unwrap()),
                     Some(value),
-                    "{name} on {uri}"
+                    "{name} on {label}"
                 );
             }
         }
