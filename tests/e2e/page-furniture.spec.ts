@@ -33,7 +33,7 @@ test('the download page curl command can be copied', async ({ page, context }) =
   await expect(copy).toBeVisible();
   await copy.click();
   const copied = await page.evaluate(() => navigator.clipboard.readText());
-  expect(copied).toContain('curl -O');
+  expect(copied).toContain('curl -fLOJ');
   expect(copied).toContain('curlme.txt');
 });
 

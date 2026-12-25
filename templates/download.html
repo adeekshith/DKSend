@@ -54,7 +54,10 @@
             <span>curl</span>
             <button type="button" class="btn btn-secondary btn-sm" data-copy-from="#curl-command">Copy</button>
           </div>
-          <pre id="curl-command">curl -O '{{ download_url }}'</pre>
+          {#- -O alone would save the URL's percent-encoded last segment; -J takes
+              the name from Content-Disposition, stripped of any directory part,
+              and -f keeps an error page from being saved as the file. -#}
+          <pre id="curl-command">curl -fLOJ '{{ download_url }}'</pre>
         </div>
       </section>
 {% endblock %}
