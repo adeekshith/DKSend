@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Pool, Row, Sqlite};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -298,7 +298,6 @@ struct UploadQuery {
 struct UploadRecord {
     code: String,
     original_filename: String,
-    stored_path: String,
     size_bytes: u64,
     sha256_hex: String,
     created_at: DateTime<Utc>,
@@ -726,9 +725,9 @@ async fn handle_upload(
     }
 
     // Usage is summed from the DB rather than the filesystem: every live file
-    // has a row, and rare crash orphans are reclaimed by the cleanup loop.
-    // Concurrent uploads can each pass this check, so the cap can overshoot
-    // by up to MAX_FILE_SIZE per in-flight upload.
+    // has a row. Orphaned files have none, so they don't count here until
+    // sweep_orphans deletes them. Concurrent uploads can each pass this check,
+    // so the cap can overshoot by up to MAX_FILE_SIZE per in-flight upload.
     let storage_left = if let Some(cap) = state.config.max_total_storage {
         let used = match sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads",
@@ -793,7 +792,7 @@ async fn handle_upload(
         }
     };
 
-    let file_path = state.config.data_dir.join("files").join(&code);
+    let file_path = upload_file_path(&state.config, &code);
     let mut file = match File::create(&file_path).await {
         Ok(file) => file,
         Err(_) => {
@@ -877,6 +876,8 @@ async fn handle_upload(
     }
     let now = Utc::now();
     let expires_at = now + ChronoDuration::from_std(expiry).unwrap_or_else(|_| ChronoDuration::seconds(0));
+    // Still written so the schema and older binaries stay valid; this binary
+    // derives the path instead (see upload_file_path).
     let stored_path = file_path.to_string_lossy().to_string();
     let delete_token = generate_delete_token();
 
@@ -1061,7 +1062,7 @@ async fn download_page(
     // Read small files so text can be shown inline; skip the I/O for anything
     // larger to avoid pulling a big upload into memory on a page view.
     let contents = if record.size_bytes <= INLINE_TEXT_LIMIT {
-        tokio::fs::read(&record.stored_path).await.ok()
+        tokio::fs::read(upload_file_path(&state.config, &record.code)).await.ok()
     } else {
         None
     };
@@ -1138,11 +1139,12 @@ async fn raw_download(
 
     // ServeFile answers Range, HEAD and conditional requests, so an interrupted
     // download resumes (curl -C -, a browser's resume) instead of restarting.
+    let file_path = upload_file_path(&state.config, &record.code);
     let serve = |headers: HeaderMap| {
         let mut request = Request::new(Body::empty());
         *request.method_mut() = method.clone();
         *request.headers_mut() = headers;
-        ServeFile::new(&record.stored_path).try_call(request)
+        ServeFile::new(&file_path).try_call(request)
     };
     let mut served = serve(headers.clone()).await;
     // tower-http ignores If-Range. Honour it (RFC 9110 §13.1.5) so a resume
@@ -1233,7 +1235,7 @@ async fn delete_record(state: &AppState, record: &UploadRecord) -> Result<(), an
         .bind(&record.code)
         .execute(&state.pool)
         .await?;
-    let _ = fs::remove_file(&record.stored_path).await;
+    let _ = fs::remove_file(upload_file_path(&state.config, &record.code)).await;
     Ok(())
 }
 
@@ -1541,8 +1543,17 @@ async fn admin_table_response(state: &AppState, token: &str) -> Response {
     }
 }
 
+// Every upload lives at DATA_DIR/files/<code>, and has since the first version.
+// The path is derived from the record's code rather than read from the
+// stored_path column, which holds whatever DATA_DIR was at upload time: with
+// the default relative ./data, a different working directory or a moved data
+// dir broke every download.
+fn upload_file_path(config: &AppConfig, code: &str) -> PathBuf {
+    config.data_dir.join("files").join(code)
+}
+
 const UPLOAD_COLUMNS: &str =
-    "code, original_filename, stored_path, size_bytes, sha256_hex, created_at, expires_at, delete_token";
+    "code, original_filename, size_bytes, sha256_hex, created_at, expires_at, delete_token";
 
 fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow::Error> {
     let created_at: String = row.try_get("created_at")?;
@@ -1550,7 +1561,6 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow
     Ok(UploadRecord {
         code: row.try_get("code")?,
         original_filename: row.try_get("original_filename")?,
-        stored_path: row.try_get("stored_path")?,
         size_bytes: row.try_get::<i64, _>("size_bytes")? as u64,
         sha256_hex: row.try_get("sha256_hex")?,
         created_at: parse_datetime(&created_at)?,
@@ -1586,6 +1596,45 @@ async fn fetch_active_uploads(pool: &Pool<Sqlite>) -> Result<Vec<UploadRecord>, 
     rows.iter().map(record_from_row).collect()
 }
 
+// Orphans are files under files/ with no row: left by a kill mid-upload or a
+// remove_file that failed. An upload still in progress has no row either, but
+// every write moves its mtime, so only files untouched this long are taken.
+const ORPHAN_MIN_AGE: Duration = Duration::from_secs(60 * 60 * 24);
+
+async fn sweep_orphans(state: &AppState) -> Result<usize, anyhow::Error> {
+    let codes: HashSet<String> = sqlx::query_scalar::<_, String>("SELECT code FROM uploads")
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .collect();
+    let mut entries = fs::read_dir(state.config.data_dir.join("files")).await?;
+    let mut removed = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Codes never start with a dot; .write-probe and the like aren't uploads
+        if name.starts_with('.') || codes.contains(&*name) {
+            continue;
+        }
+        let stale = entry.metadata().await.is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= ORPHAN_MIN_AGE)
+        });
+        if !stale {
+            continue;
+        }
+        match fs::remove_file(entry.path()).await {
+            Ok(()) => removed += 1,
+            Err(err) => eprintln!("cleanup: failed to remove orphan {name}: {err}"),
+        }
+    }
+    Ok(removed)
+}
+
 async fn cleanup_loop(state: AppState, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(state.config.cleanup_interval);
     loop {
@@ -1593,8 +1642,13 @@ async fn cleanup_loop(state: AppState, mut shutdown_rx: tokio::sync::watch::Rece
             _ = interval.tick() => {}
             _ = shutdown_rx.changed() => break,
         }
+        match sweep_orphans(&state).await {
+            Ok(0) => {}
+            Ok(count) => eprintln!("cleanup: removed {count} orphaned file(s)"),
+            Err(err) => eprintln!("cleanup: orphan sweep failed: {err}"),
+        }
         let now = Utc::now().to_rfc3339();
-        let rows = match sqlx::query("SELECT code, stored_path FROM uploads WHERE expires_at <= ?")
+        let rows = match sqlx::query("SELECT code FROM uploads WHERE expires_at <= ?")
             .bind(&now)
             .fetch_all(&state.pool)
             .await
@@ -1623,12 +1677,12 @@ async fn cleanup_loop(state: AppState, mut shutdown_rx: tokio::sync::watch::Rece
         }
 
         for row in rows {
-            let stored_path: String = match row.try_get("stored_path") {
-                Ok(path) => path,
+            let code: String = match row.try_get("code") {
+                Ok(code) => code,
                 Err(_) => continue,
             };
-            if let Err(err) = fs::remove_file(&stored_path).await {
-                eprintln!("cleanup: failed to remove file {stored_path}: {err}");
+            if let Err(err) = fs::remove_file(upload_file_path(&state.config, &code)).await {
+                eprintln!("cleanup: failed to remove file for {code}: {err}");
             }
         }
     }
@@ -2740,6 +2794,44 @@ mod tests {
         assert_eq!(body.as_ref(), content.as_bytes());
     }
 
+    // stored_path holds DATA_DIR as it was at upload time, so with the default
+    // relative ./data a different working directory or a moved data dir made
+    // every download 404. Reads, deletes and cleanup derive the path instead.
+    #[tokio::test]
+    async fn uploads_are_found_wherever_stored_path_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (code, token) = upload_for_delete(&state).await; // "delete me"
+        sqlx::query("UPDATE uploads SET stored_path = 'old-cwd/data/files/gone' WHERE code = ?")
+            .bind(&code)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let response = test_app(state.clone())
+            .oneshot(Request::get(format!("/raw/{code}/victim.txt")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"delete me");
+
+        // The download page reads the same file to show its text inline
+        let response = test_app(state.clone())
+            .oneshot(Request::get(format!("/{code}/victim.txt")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains(">delete me</pre>"));
+
+        let response = test_app(state.clone())
+            .oneshot(Request::delete(format!("/{code}?token={token}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!upload_file_path(&state.config, &code).exists());
+    }
+
     #[tokio::test]
     async fn raw_download_has_content_length() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3649,7 +3741,6 @@ mod tests {
         let record = UploadRecord {
             code: "abc".to_string(),
             original_filename: "quiet.txt".to_string(),
-            stored_path: String::new(),
             size_bytes: 12,
             sha256_hex: String::new(),
             created_at: Utc::now(),
@@ -3719,7 +3810,6 @@ mod tests {
         let record = UploadRecord {
             code: "abc".to_string(),
             original_filename: "report.pdf".to_string(),
-            stored_path: String::new(),
             size_bytes: 2048,
             sha256_hex: String::new(),
             created_at: Utc::now(),
@@ -3742,7 +3832,6 @@ mod tests {
         let record = UploadRecord {
             code: "abc".to_string(),
             original_filename: r#"a" onmouseover="x"#.to_string(),
-            stored_path: String::new(),
             size_bytes: 10,
             sha256_hex: String::new(),
             created_at: Utc::now(),
@@ -4410,6 +4499,33 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
     }
 
+    // Orphans have no row, so the storage cap never sees them and only the
+    // sweep reclaims their space. It must spare live files, uploads still being
+    // written (no row yet, fresh mtime) and non-uploads such as .write-probe.
+    #[tokio::test]
+    async fn orphan_sweep_removes_only_stale_files_without_a_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let (live, _) = upload_for_delete(&state).await;
+        let files = state.config.data_dir.join("files");
+        let long_ago = std::time::SystemTime::now() - ORPHAN_MIN_AGE - Duration::from_secs(60);
+        for name in [live.as_str(), "orphan", ".write-probe"] {
+            let path = files.join(name);
+            if !path.exists() {
+                std::fs::write(&path, b"x").unwrap();
+            }
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(long_ago).unwrap();
+        }
+        std::fs::write(files.join("inflight"), b"x").unwrap();
+
+        assert_eq!(sweep_orphans(&state).await.unwrap(), 1);
+        assert!(!files.join("orphan").exists());
+        for kept in [live.as_str(), ".write-probe", "inflight"] {
+            assert!(files.join(kept).exists(), "{kept} should survive the sweep");
+        }
+    }
+
     #[test]
     fn upload_page_shows_token_field_when_auth_enabled() {
         let mut config = test_config(PathBuf::from("./data"));
@@ -4488,7 +4604,6 @@ mod tests {
         let record = UploadRecord {
             code: "abc".to_string(),
             original_filename: "{{download_url}}".to_string(),
-            stored_path: String::new(),
             size_bytes: 3,
             sha256_hex: String::new(),
             created_at: Utc::now(),
