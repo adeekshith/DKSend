@@ -602,9 +602,26 @@
     margin-right: auto;
   }
 
-  /* Wide enough for "Copied!", so the feedback doesn't push Wrap aside. */
+  /* As wide as its widest label in whatever font renders it, so "Copied!"
+     never pushes Wrap aside: the other labels sit in zero-height rows above
+     and below the visible one, and `/ ""` keeps them out of the name. */
   .copy-preview {
-    min-width: 6em;
+    flex-direction: column;
+  }
+
+  .copy-preview::before,
+  .copy-preview::after {
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+  }
+
+  .copy-preview::before {
+    content: "Copied!" / "";
+  }
+
+  .copy-preview::after {
+    content: "Copy failed" / "";
   }
 
   .text-body {

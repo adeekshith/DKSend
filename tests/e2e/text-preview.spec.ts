@@ -71,6 +71,15 @@ test.describe('Copy text', () => {
     expect(await copiedText(page)).toBe(text);
   });
 
+  test('its accessible name says Copied!, then goes back to Copy text', async ({ page }) => {
+    await page.goto(await share(page, 'name.txt', NOTE));
+    const copy = copyButton(page);
+    await expect(copy).toHaveAccessibleName('Copy text');
+    await copy.click();
+    await expect(copy).toHaveAccessibleName('Copied!');
+    await expect(copy).toHaveAccessibleName('Copy text');
+  });
+
   test('sits in the preview toolbar right of Wrap, not in the header', async ({ page }) => {
     await page.goto(await share(page, 'where.txt', NOTE));
     const toolbar = page.locator('.content-block > .content-head');
@@ -409,6 +418,7 @@ test.describe('without JavaScript', () => {
   test('long text scrolls inside the preview, with no dead controls', async ({ page }) => {
     await page.goto(await share(page, 'long.log', longLog(200)));
     expect(await isClipped(page)).toBe(true);
+    await expect(page.locator('[data-copy-from="#file-contents"]')).toBeHidden();
     await expect(page.locator('[data-wrap-toggle]')).toBeHidden();
     await expect(page.locator('[data-expand]')).toBeHidden();
   });

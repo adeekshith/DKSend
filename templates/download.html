@@ -28,7 +28,7 @@
             {#- Hidden until app.js wires them up, so a page without JS shows no
                 dead controls: the text just wraps and scrolls inside. -#}
             <button type="button" class="btn btn-secondary btn-sm" data-wrap-toggle aria-pressed="true" aria-controls="file-contents" hidden>Wrap</button>
-            <button type="button" class="btn btn-secondary btn-sm copy-preview" data-copy-from="#file-contents" aria-label="Copy text">Copy</button>
+            <button type="button" class="btn btn-secondary btn-sm copy-preview" data-copy-from="#file-contents" aria-label="Copy text" hidden>Copy</button>
           </div>
           {#- No whitespace between the spans: inside a <pre> it would become part
               of the text that Copy text reads. -#}
