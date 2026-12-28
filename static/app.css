@@ -598,6 +598,15 @@
     color: var(--muted);
   }
 
+  .content-block > .content-head > span {
+    margin-right: auto;
+  }
+
+  /* Wide enough for "Copied!", so the feedback doesn't push Wrap aside. */
+  .copy-preview {
+    min-width: 6em;
+  }
+
   .text-body {
     --digits: 0;
     --gutter: calc(var(--digits) * 1ch + 2ch);

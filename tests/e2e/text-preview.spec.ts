@@ -43,14 +43,55 @@ test.describe('Copy text', () => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   });
 
+  const copyButton = (page: Page) => page.locator('[data-copy-from="#file-contents"]');
+  const copiedText = async (page: Page) => {
+    await copyButton(page).click();
+    await expect(copyButton(page)).toHaveText('Copied!');
+    return clipboard(page);
+  };
+
   test('copies exactly the uploaded text', async ({ page }) => {
     await page.goto(await share(page, 'note.txt', NOTE));
-    // Not by name: the name changes to Copied! on click
-    const copy = page.locator('[data-copy-from="#file-contents"]');
-    await expect(copy).toHaveText('Copy text');
-    await copy.click();
-    await expect(copy).toHaveText('Copied!');
-    expect(await clipboard(page)).toBe(NOTE);
+    await expect(copyButton(page)).toHaveText('Copy');
+    expect(await copiedText(page)).toBe(NOTE);
+  });
+
+  test('copies the whole file while the preview is collapsed', async ({ page }) => {
+    const log = longLog(200);
+    await page.goto(await share(page, 'collapsed.log', log));
+    await expect(page.locator('[data-expand]')).toHaveAttribute('aria-expanded', 'false');
+    expect(await isClipped(page)).toBe(true);
+    expect(await copiedText(page)).toBe(log);
+  });
+
+  test('copies the whole file past the 5,000-line cap', async ({ page }) => {
+    const text = `\n${'z\n'.repeat(5001)}`;
+    await page.goto(await share(page, 'huge-copy.txt', text));
+    await expect(page.locator('#file-contents .ln')).toHaveCount(0);
+    expect(await copiedText(page)).toBe(text);
+  });
+
+  test('sits in the preview toolbar right of Wrap, not in the header', async ({ page }) => {
+    await page.goto(await share(page, 'where.txt', NOTE));
+    const toolbar = page.locator('.content-block > .content-head');
+    const copy = toolbar.getByRole('button', { name: 'Copy text', exact: true });
+    await expect(copy, 'a short label, with the full purpose as its name').toHaveText('Copy');
+    await expect(page.locator('.file-head').getByRole('button')).toHaveCount(0);
+    await expect(page.locator('.file-head .actions > *')).toHaveText(['Download']);
+    const wrap = (await toolbar.getByRole('button', { name: 'Wrap' }).boundingBox())!;
+    const copyBox = (await copy.boundingBox())!;
+    expect(copyBox.x, 'Copy is rightmost, as in the curl block').toBeGreaterThan(wrap.x + wrap.width);
+  });
+
+  test('saying Copied! neither moves Wrap nor resizes the button', async ({ page }) => {
+    await page.goto(await share(page, 'steady.txt', NOTE));
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    await expect(wrap).toBeVisible();
+    const wrapBefore = await wrap.boundingBox();
+    const copyBefore = (await copyButton(page).boundingBox())!;
+    await copiedText(page);
+    expect(await wrap.boundingBox()).toEqual(wrapBefore);
+    expect((await copyButton(page).boundingBox())!.width).toBe(copyBefore.width);
   });
 
   // Chromium leaves a block's last newline out of a selection, bare <pre> or

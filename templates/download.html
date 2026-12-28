@@ -18,9 +18,6 @@
             <p><span class="meta-fact">{{ size }}</span>&nbsp;· <span class="meta-fact">uploaded <time datetime="{{ created_at }}">{{ created_at_utc }}</time></span>&nbsp;· <span class="meta-fact expiry">expires in {{ expires_in }}</span></p>
           </div>
           <div class="actions">
-            {%- if preview.is_some() %}
-            <button type="button" class="btn btn-secondary" data-copy-from="#file-contents">Copy text</button>
-            {%- endif %}
             <a class="btn btn-primary" href="{{ download_url }}">Download</a>
           </div>
         </header>
@@ -31,6 +28,7 @@
             {#- Hidden until app.js wires them up, so a page without JS shows no
                 dead controls: the text just wraps and scrolls inside. -#}
             <button type="button" class="btn btn-secondary btn-sm" data-wrap-toggle aria-pressed="true" aria-controls="file-contents" hidden>Wrap</button>
+            <button type="button" class="btn btn-secondary btn-sm copy-preview" data-copy-from="#file-contents" aria-label="Copy text">Copy</button>
           </div>
           {#- No whitespace between the spans: inside a <pre> it would become part
               of the text that Copy text reads. -#}

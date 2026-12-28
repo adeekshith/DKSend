@@ -3119,18 +3119,19 @@ mod tests {
         let mut state = test_state(tmp.path()).await;
         let text = download_page_html(&state, "note.txt", b"hello".to_vec()).await;
         assert!(text.contains(r#"<details class="share">"#), "closed under a text preview");
-        assert!(text.contains(">Copy text<"));
+        let copy_preview = r##"data-copy-from="#file-contents""##;
+        assert!(text.contains(copy_preview));
 
         let binary = download_page_html(&state, "blob.bin", vec![0x00, 0x01]).await;
         assert!(binary.contains(r#"<details class="share" open>"#), "open with no preview");
-        assert!(!binary.contains("Copy text"), "nothing to copy from a binary file");
+        assert!(!binary.contains(copy_preview), "nothing to copy from a binary file");
 
         state.config.max_file_size = INLINE_TEXT_LIMIT + 1024;
         let big = vec![b'a'; (INLINE_TEXT_LIMIT + 1) as usize];
         let big = download_page_html(&state, "big.txt", big).await;
         assert!(!big.contains("content-block"), "too big to preview");
         assert!(big.contains(r#"<details class="share" open>"#), "so the share section is open");
-        assert!(!big.contains("Copy text"));
+        assert!(!big.contains(copy_preview));
     }
 
     #[test]

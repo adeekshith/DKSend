@@ -100,7 +100,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       ).toBeGreaterThanOrEqual(4.5);
     });
 
-    test('the text preview, its toolbar, Wrap on and off, and the share section are readable', async ({ page }) => {
+    test('the text preview, its toolbar, Wrap on and off, Copy, and the share section are readable', async ({ page }) => {
       const text = Array.from({ length: 200 }, (_, i) => `line ${i + 1}\n`).join('');
       const upload = await page.request.put('/?name=contrast.txt', { data: text });
       await page.goto((await upload.json()).download_page_url);
@@ -117,6 +117,11 @@ for (const colorScheme of ['light', 'dark'] as const) {
         ['line numbers', await paintedColor(page, '#file-contents .ln', 'color', '::before'), surface],
         ['toolbar line count', await paintedColor(page, '.content-block > .content-head > span', 'color'), surface],
         ['Wrap button, on', ...(await wrapColors())],
+        [
+          'toolbar Copy',
+          await paintedColor(page, '.content-head [data-copy-from="#file-contents"]', 'color'),
+          await paintedColor(page, '.content-head [data-copy-from="#file-contents"]', 'background-color'),
+        ],
         ['Show all', await paintedColor(page, '[data-expand]', 'color'), surface],
         ['share summary', await paintedColor(page, '.share > summary', 'color'), card],
         ['share summary hint', await paintedColor(page, '.share .hint', 'color'), card],
