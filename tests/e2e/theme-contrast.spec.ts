@@ -100,24 +100,32 @@ for (const colorScheme of ['light', 'dark'] as const) {
       ).toBeGreaterThanOrEqual(4.5);
     });
 
-    test('the text preview, its toolbar and the share summary are readable', async ({ page }) => {
+    test('the text preview, its toolbar, Wrap on and off, and the share section are readable', async ({ page }) => {
       const text = Array.from({ length: 200 }, (_, i) => `line ${i + 1}\n`).join('');
       const upload = await page.request.put('/?name=contrast.txt', { data: text });
       await page.goto((await upload.json()).download_page_url);
       await expect(page.locator('[data-expand]')).toBeVisible();
       const surface = await paintedColor(page, '.content-block', 'background-color');
       const card = await paintedColor(page, '.download-card', 'background-color');
-      const wrapButton = await paintedColor(page, '[data-wrap-toggle]', 'background-color');
+      const curlBlock = await paintedColor(page, '.code', 'background-color');
+      const wrap = '[data-wrap-toggle]';
+      const wrapColors = async () =>
+        [await paintedColor(page, wrap, 'color'), await paintedColor(page, wrap, 'background-color')];
       // [what, text colour, the background it sits on]
       const pairs = [
         ['preview text', await paintedColor(page, '#file-contents', 'color'), surface],
         ['line numbers', await paintedColor(page, '#file-contents .ln', 'color', '::before'), surface],
         ['toolbar line count', await paintedColor(page, '.content-block > .content-head > span', 'color'), surface],
-        ['Wrap button', await paintedColor(page, '[data-wrap-toggle]', 'color'), wrapButton],
+        ['Wrap button, on', ...(await wrapColors())],
         ['Show all', await paintedColor(page, '[data-expand]', 'color'), surface],
         ['share summary', await paintedColor(page, '.share > summary', 'color'), card],
         ['share summary hint', await paintedColor(page, '.share .hint', 'color'), card],
+        ['curl label', await paintedColor(page, '.code .content-head > span', 'color'), curlBlock],
       ];
+      await page.locator(wrap).click();
+      await page.mouse.move(0, 0);
+      await expect(page.locator(wrap)).toHaveAttribute('aria-pressed', 'false');
+      pairs.push(['Wrap button, off', ...(await wrapColors())]);
       for (const [what, fg, bg] of pairs) {
         const ratio = contrast(fg, bg);
         expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`)

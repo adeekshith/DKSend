@@ -366,18 +366,24 @@
     font-weight: 600;
   }
 
-  .mode-tab[aria-pressed="true"] {
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-
   .mode-tab:hover {
     background: color-mix(in srgb, var(--card), var(--accent) 10%);
     color: var(--ink);
   }
 
-  .mode-tab[aria-pressed="true"]:hover {
+  /* One pressed look for every toggle: the File/Text tabs here and the
+     preview's Wrap button. */
+  .mode-tab[aria-pressed="true"],
+  .btn[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .mode-tab[aria-pressed="true"]:hover,
+  .btn[aria-pressed="true"]:hover:not(:disabled) {
     background: var(--accent-hover);
+    border-color: var(--accent-hover);
     color: var(--on-accent);
   }
 
@@ -455,11 +461,15 @@
     cursor: text;
   }
 
-  .row-label {
+  .row-label,
+  .code-label {
     font-size: 12px;
     font-weight: 600;
     letter-spacing: 0.04em;
     color: var(--muted);
+  }
+
+  .row-label {
     white-space: nowrap;
     min-width: 64px;
     text-align: right;
@@ -539,6 +549,12 @@
     color: var(--muted);
   }
 
+  /* Each fact wraps as a unit, so a narrow screen breaks the meta line only
+     between facts, never inside "expires in 23 hours". */
+  .meta-fact {
+    display: inline-block;
+  }
+
   .code {
     margin-top: 20px;
     background: var(--code-bg);
@@ -547,10 +563,9 @@
     border-radius: 12px;
   }
 
-  .code span {
-    font-size: 12px;
-    text-transform: uppercase;
-    color: color-mix(in srgb, var(--accent), white 20%);
+  /* --muted is for the card; the curl block is dark in both schemes. */
+  .code-label {
+    color: color-mix(in srgb, var(--code-ink), var(--code-bg) 35%);
   }
 
   .code pre {
