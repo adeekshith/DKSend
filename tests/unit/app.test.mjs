@@ -18,6 +18,13 @@ class MockElement {
     this.dataset = {};
     this.files = [];
     this.style = {};
+    this.attributes = {};
+  }
+  getAttribute(name) {
+    return name in this.attributes ? this.attributes[name] : null;
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
   }
   addEventListener(event, handler) {
     if (!this._listeners[event]) this._listeners[event] = [];
@@ -189,7 +196,7 @@ function loadApp(dom, opts = {}) {
   const getResponse = () => (responses.length ? responses.shift() : { status: 200, json: SUCCESS_JSON });
   const FakeXHR = makeFakeXhrClass(getResponse, !!opts.manual);
   const fakeNav = { clipboard: { writeText: async () => {} } };
-  const exposed = wrapped(document, fakeNav, undefined, (fn) => fn(), opts.window || {}, FakeXHR);
+  const exposed = wrapped(document, fakeNav, undefined, opts.setTimeout || ((fn) => fn()), opts.window || {}, FakeXHR);
   return {
     exposed,
     instances: FakeXHR.instances,
@@ -917,6 +924,49 @@ describe('interpolated values are escaped', () => {
       !dom.resultDiv.innerHTML.includes('onmouseover="'),
       'a bare quote must not terminate the attribute',
     );
+  });
+});
+
+describe('copy button feedback', () => {
+  const pending = [];
+  const { setButtonState } = loadApp(makeDom(), {
+    expose: ['setButtonState'],
+    setTimeout: (fn) => pending.push(fn),
+  }).exposed;
+  const restore = () => pending.splice(0).forEach((fn) => fn());
+  const button = (text, ariaLabel) => {
+    const el = new MockElement('button');
+    el.textContent = text;
+    if (ariaLabel) el.setAttribute('aria-label', ariaLabel);
+    return el;
+  };
+
+  it('puts the status in an aria-label too, then restores both', () => {
+    for (const [ok, status] of [[true, 'Copied!'], [false, 'Copy failed']]) {
+      const copy = button('Copy', 'Copy text');
+      setButtonState(copy, ok);
+      assert.equal(copy.textContent, status);
+      assert.equal(copy.getAttribute('aria-label'), status);
+      restore();
+      assert.equal(copy.textContent, 'Copy');
+      assert.equal(copy.getAttribute('aria-label'), 'Copy text');
+    }
+  });
+
+  it('restores the original name after a second click mid-status', () => {
+    const copy = button('Copy', 'Copy text');
+    setButtonState(copy, true);
+    setButtonState(copy, true);
+    restore();
+    assert.equal(copy.textContent, 'Copy');
+    assert.equal(copy.getAttribute('aria-label'), 'Copy text');
+  });
+
+  it('leaves a button without an aria-label without one', () => {
+    const copy = button('Copy');
+    setButtonState(copy, true);
+    restore();
+    assert.equal(copy.getAttribute('aria-label'), null);
   });
 });
 

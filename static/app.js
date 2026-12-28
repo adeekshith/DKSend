@@ -43,11 +43,22 @@ const escapeHtml = (value) =>
     .replace(/'/g, '&#39;');
 
 const setButtonState = (button, ok) => {
+  const status = ok ? 'Copied!' : 'Copy failed';
   const original = button.dataset.label || button.textContent;
   button.dataset.label = original;
-  button.textContent = ok ? 'Copied!' : 'Copy failed';
+  button.textContent = status;
+  // An aria-label outranks the text, so screen readers hear the status only
+  // if it goes there too.
+  const name = button.dataset.name || button.getAttribute('aria-label');
+  if (name) {
+    button.dataset.name = name;
+    button.setAttribute('aria-label', status);
+  }
   setTimeout(() => {
     button.textContent = original;
+    if (name) {
+      button.setAttribute('aria-label', name);
+    }
   }, 1500);
 };
 
@@ -102,10 +113,11 @@ for (const time of document.querySelectorAll?.('time[datetime]') || []) {
   }
 }
 
-// Download page text preview: the Wrap toggle, and Show all for text taller
-// than the capped preview.
+// Download page text preview: Copy, the Wrap toggle, and Show all for text
+// taller than the capped preview.
 const textPreview = document.getElementById('file-contents');
 if (textPreview) {
+  const copyButton = document.querySelector('[data-copy-from="#file-contents"]');
   const wrapToggle = document.querySelector('[data-wrap-toggle]');
   const expandToggle = document.querySelector('[data-expand]');
   const showAllLabel = expandToggle.textContent;
@@ -130,6 +142,7 @@ if (textPreview) {
     }
   });
 
+  copyButton.hidden = false;
   wrapToggle.hidden = false;
   syncExpandToggle();
   window.addEventListener('resize', syncExpandToggle);

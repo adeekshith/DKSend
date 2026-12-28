@@ -1,4 +1,4 @@
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Locator, Page } from '@playwright/test';
 
 // Shares through the API and returns the download page URL.
 async function share(page: Page, name: string, body: string | Buffer): Promise<string> {
@@ -43,14 +43,64 @@ test.describe('Copy text', () => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   });
 
+  const copyButton = (page: Page) => page.locator('[data-copy-from="#file-contents"]');
+  const copiedText = async (page: Page) => {
+    await copyButton(page).click();
+    await expect(copyButton(page)).toHaveText('Copied!');
+    return clipboard(page);
+  };
+
   test('copies exactly the uploaded text', async ({ page }) => {
     await page.goto(await share(page, 'note.txt', NOTE));
-    // Not by name: the name changes to Copied! on click
-    const copy = page.locator('[data-copy-from="#file-contents"]');
-    await expect(copy).toHaveText('Copy text');
+    await expect(copyButton(page)).toHaveText('Copy');
+    expect(await copiedText(page)).toBe(NOTE);
+  });
+
+  test('copies the whole file while the preview is collapsed', async ({ page }) => {
+    const log = longLog(200);
+    await page.goto(await share(page, 'collapsed.log', log));
+    await expect(page.locator('[data-expand]')).toHaveAttribute('aria-expanded', 'false');
+    expect(await isClipped(page)).toBe(true);
+    expect(await copiedText(page)).toBe(log);
+  });
+
+  test('copies the whole file past the 5,000-line cap', async ({ page }) => {
+    const text = `\n${'z\n'.repeat(5001)}`;
+    await page.goto(await share(page, 'huge-copy.txt', text));
+    await expect(page.locator('#file-contents .ln')).toHaveCount(0);
+    expect(await copiedText(page)).toBe(text);
+  });
+
+  test('its accessible name says Copied!, then goes back to Copy text', async ({ page }) => {
+    await page.goto(await share(page, 'name.txt', NOTE));
+    const copy = copyButton(page);
+    await expect(copy).toHaveAccessibleName('Copy text');
     await copy.click();
-    await expect(copy).toHaveText('Copied!');
-    expect(await clipboard(page)).toBe(NOTE);
+    await expect(copy).toHaveAccessibleName('Copied!');
+    await expect(copy).toHaveAccessibleName('Copy text');
+  });
+
+  test('sits in the preview toolbar right of Wrap, not in the header', async ({ page }) => {
+    await page.goto(await share(page, 'where.txt', NOTE));
+    const toolbar = page.locator('.content-block > .content-head');
+    const copy = toolbar.getByRole('button', { name: 'Copy text', exact: true });
+    await expect(copy, 'a short label, with the full purpose as its name').toHaveText('Copy');
+    await expect(page.locator('.file-head').getByRole('button')).toHaveCount(0);
+    await expect(page.locator('.file-head .actions > *')).toHaveText(['Download']);
+    const wrap = (await toolbar.getByRole('button', { name: 'Wrap' }).boundingBox())!;
+    const copyBox = (await copy.boundingBox())!;
+    expect(copyBox.x, 'Copy is rightmost, as in the curl block').toBeGreaterThan(wrap.x + wrap.width);
+  });
+
+  test('saying Copied! neither moves Wrap nor resizes the button', async ({ page }) => {
+    await page.goto(await share(page, 'steady.txt', NOTE));
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    await expect(wrap).toBeVisible();
+    const wrapBefore = await wrap.boundingBox();
+    const copyBefore = (await copyButton(page).boundingBox())!;
+    await copiedText(page);
+    expect(await wrap.boundingBox()).toEqual(wrapBefore);
+    expect((await copyButton(page).boundingBox())!.width).toBe(copyBefore.width);
   });
 
   // Chromium leaves a block's last newline out of a selection, bare <pre> or
@@ -98,6 +148,27 @@ test.describe('Copy text', () => {
 
 test.describe('Wrap', () => {
   const WIDE = `short\n${'y'.repeat(2000)}\n`;
+
+  test("looks pressed when on, like the upload page's File/Text toggle", async ({ page }) => {
+    const look = (button: Locator) =>
+      button.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return { background: style.backgroundColor, color: style.color };
+      });
+    await page.goto('/');
+    const pressedTab = await look(page.locator('.mode-tab[aria-pressed="true"]'));
+    await page.goto(await share(page, 'look.txt', WIDE));
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    const on = await look(wrap);
+    await wrap.click();
+    await page.mouse.move(0, 0);
+    await expect(wrap).toHaveAttribute('aria-pressed', 'false');
+    const off = await look(wrap);
+    expect(off.background, 'off must look different from on').not.toBe(on.background);
+    expect(off.color).not.toBe(on.color);
+    expect(on.background, 'on, the same fill as the selected File/Text tab').toBe(pressedTab.background);
+    expect(on.color).toBe(pressedTab.color);
+  });
 
   test('wraps by default and toggles with aria-pressed', async ({ page }) => {
     await page.goto(await share(page, 'wide.txt', WIDE));
@@ -237,6 +308,12 @@ test.describe('Share and verify', () => {
     await expect(curlCopy).toHaveText('Copied!');
     expect(await clipboard(page)).toBe(`curl -fLOJ '${rawUrl}'`);
   });
+
+  test('labels the curl command as typed, not in capitals', async ({ page }) => {
+    await page.goto(await share(page, 'curl-label.txt', NOTE));
+    await page.getByText('Share and verify').click();
+    await expect(page.locator('.code .content-head > span')).toHaveText('curl', { useInnerText: true });
+  });
 });
 
 test('the upload time reads as relative, with the local time on hover', async ({ page }) => {
@@ -253,6 +330,56 @@ test('past 5,000 lines the preview is unnumbered but still exact', async ({ page
   await expect(page.locator('.content-block .content-head')).toContainText('5002 lines');
   await expect(page.locator('#file-contents .ln')).toHaveCount(0);
   expect(await preview(page).evaluate((el) => el.textContent)).toBe(text);
+});
+
+// The meta line's " · "-separated facts, each with the number of lines it
+// spans, and the number of lines the whole meta line spans.
+const metaLayout = (page: Page) =>
+  page.locator('.file-meta p').evaluate((p) => {
+    const lineCount = (range: Range) => {
+      const tops = Array.from(range.getClientRects())
+        .filter((rect) => rect.width > 0)
+        .map((rect) => rect.top)
+        .sort((a, b) => a - b);
+      return tops.filter((top, i) => i === 0 || top - tops[i - 1] > 8).length;
+    };
+    const texts: Text[] = [];
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) texts.push(walker.currentNode as Text);
+    const at = (offset: number): [Text, number] => {
+      for (const text of texts) {
+        if (offset <= text.length) return [text, offset];
+        offset -= text.length;
+      }
+      throw new Error('offset past the end of the meta line');
+    };
+    const whole = document.createRange();
+    whole.selectNodeContents(p);
+    const facts: { fact: string; lines: number }[] = [];
+    let start = 0;
+    for (const fact of p.textContent!.split(/\s·\s/)) {
+      const range = document.createRange();
+      range.setStart(...at(start));
+      range.setEnd(...at(start + fact.length));
+      facts.push({ fact, lines: lineCount(range) });
+      start += fact.length + ' · '.length;
+    }
+    return { lines: lineCount(whole), facts };
+  });
+
+test.describe('on a phone, the meta line', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test('wraps between facts, never inside "expires in N hours"', async ({ page }) => {
+    await page.goto(await share(page, 'meta.txt', NOTE));
+    await expect(page.locator('.file-meta time')).toHaveText('just now');
+    const { lines, facts } = await metaLayout(page);
+    expect(lines, 'the meta line should need more than one line at this width').toBeGreaterThan(1);
+    expect(facts.map(({ fact }) => fact)).toContainEqual(expect.stringMatching(/^expires in \d+ hours$/));
+    for (const { fact, lines: factLines } of facts) {
+      expect(factLines, `"${fact}" should stay on one line`).toBe(1);
+    }
+  });
 });
 
 test('the actions sit beside the filename, and stack under it below 720px', async ({ page }) => {
@@ -291,6 +418,7 @@ test.describe('without JavaScript', () => {
   test('long text scrolls inside the preview, with no dead controls', async ({ page }) => {
     await page.goto(await share(page, 'long.log', longLog(200)));
     expect(await isClipped(page)).toBe(true);
+    await expect(page.locator('[data-copy-from="#file-contents"]')).toBeHidden();
     await expect(page.locator('[data-wrap-toggle]')).toBeHidden();
     await expect(page.locator('[data-expand]')).toBeHidden();
   });
