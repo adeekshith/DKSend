@@ -15,7 +15,7 @@
         <header class="file-head">
           <div class="file-meta">
             <h2>{{ filename }}</h2>
-            <p>{{ size }} · uploaded <time datetime="{{ created_at }}">{{ created_at_utc }}</time> · <span class="expiry">expires in {{ expires_in }}</span></p>
+            <p><span class="meta-fact">{{ size }}</span>&nbsp;· <span class="meta-fact">uploaded <time datetime="{{ created_at }}">{{ created_at_utc }}</time></span>&nbsp;· <span class="meta-fact expiry">expires in {{ expires_in }}</span></p>
           </div>
           <div class="actions">
             {%- if preview.is_some() %}
@@ -71,7 +71,7 @@
           </div>
           <div class="code">
             <div class="content-head">
-              <span>curl</span>
+              <span class="code-label">curl</span>
               <button type="button" class="btn btn-secondary btn-sm" data-copy-from="#curl-command">Copy</button>
             </div>
             {#- -O alone would save the URL's percent-encoded last segment; -J takes
