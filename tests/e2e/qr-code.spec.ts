@@ -19,6 +19,9 @@ test.describe('QR codes', () => {
 
     const href = await page.locator('[data-result] a').first().getAttribute('href');
     await page.goto(href!);
+    // A text page folds the QR into its share section
+    await expect(page.locator('.qr-block svg')).toBeHidden();
+    await page.getByText('Share and verify').click();
     await expect(page.locator('.qr-block svg')).toBeVisible();
   });
 });

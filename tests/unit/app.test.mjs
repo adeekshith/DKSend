@@ -177,17 +177,21 @@ function makeFakeXhrClass(getResponse, manual) {
   return FakeXHR;
 }
 
+// opts.expose names top-level consts of app.js to hand back as `exposed`, by
+// returning them from the evaluated body, so nothing is exported for tests.
 function loadApp(dom, opts = {}) {
   const { document } = dom;
   // Inject globals and evaluate app.js
   const code = readFileSync(new URL('../../static/app.js', import.meta.url), 'utf8');
-  const wrapped = new Function('document', 'navigator', 'fetch', 'setTimeout', 'window', 'XMLHttpRequest', code);
+  const expose = opts.expose ? `\nreturn { ${opts.expose.join(', ')} };` : '';
+  const wrapped = new Function('document', 'navigator', 'fetch', 'setTimeout', 'window', 'XMLHttpRequest', code + expose);
   const responses = opts.responses ? [...opts.responses] : [];
   const getResponse = () => (responses.length ? responses.shift() : { status: 200, json: SUCCESS_JSON });
   const FakeXHR = makeFakeXhrClass(getResponse, !!opts.manual);
   const fakeNav = { clipboard: { writeText: async () => {} } };
-  wrapped(document, fakeNav, undefined, (fn) => fn(), opts.window || {}, FakeXHR);
+  const exposed = wrapped(document, fakeNav, undefined, (fn) => fn(), opts.window || {}, FakeXHR);
   return {
+    exposed,
     instances: FakeXHR.instances,
     getLastFetch: () => {
       const last = FakeXHR.instances[FakeXHR.instances.length - 1];
@@ -913,5 +917,72 @@ describe('interpolated values are escaped', () => {
       !dom.resultDiv.innerHTML.includes('onmouseover="'),
       'a bare quote must not terminate the attribute',
     );
+  });
+});
+
+describe('relative upload time', () => {
+  const { relativeTimeText } = loadApp(makeDom(), { expose: ['relativeTimeText'] }).exposed;
+  const now = Date.parse('2026-12-28T12:00:00Z');
+  const ago = (seconds) => relativeTimeText(now - seconds * 1000, now);
+
+  it('reads anything under a minute as just now', () => {
+    assert.equal(ago(0), 'just now');
+    assert.equal(ago(59), 'just now');
+  });
+
+  it('counts minutes from 60 seconds, singular then plural', () => {
+    assert.equal(ago(60), '1 minute ago');
+    assert.equal(ago(119), '1 minute ago');
+    assert.equal(ago(120), '2 minutes ago');
+    assert.equal(ago(59 * 60 + 59), '59 minutes ago');
+  });
+
+  it('counts hours from 60 minutes', () => {
+    assert.equal(ago(60 * 60), '1 hour ago');
+    assert.equal(ago(2 * 60 * 60), '2 hours ago');
+    assert.equal(ago(24 * 60 * 60 - 1), '23 hours ago');
+  });
+
+  it('counts days from 24 hours', () => {
+    assert.equal(ago(24 * 60 * 60), 'yesterday');
+    assert.equal(ago(2 * 24 * 60 * 60), '2 days ago');
+    assert.equal(ago(30 * 24 * 60 * 60), '30 days ago');
+  });
+
+  it('reads a time in the future, from clock skew, as just now', () => {
+    assert.equal(ago(-5), 'just now');
+    assert.equal(ago(-3 * 60 * 60), 'just now');
+  });
+
+  it('takes the Date the page parses from the datetime attribute', () => {
+    assert.equal(relativeTimeText(new Date(now - 5 * 60 * 1000), now), '5 minutes ago');
+  });
+
+  it('gives null for an invalid date', () => {
+    assert.equal(relativeTimeText(new Date('not a date'), now), null);
+  });
+});
+
+describe('download page upload time', () => {
+  const loadWithTimes = (times) => {
+    const dom = makeDom();
+    dom.document.querySelectorAll = (sel) => (sel === 'time[datetime]' ? times : []);
+    loadApp(dom);
+  };
+  const SERVER_TEXT = '28 Dec 2026, 05:46 UTC';
+
+  it('replaces the UTC text with relative time, and the local time as its title', () => {
+    const dateTime = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const time = { dateTime, textContent: SERVER_TEXT, title: '' };
+    loadWithTimes([time]);
+    assert.equal(time.textContent, '5 minutes ago');
+    assert.equal(time.title, new Date(dateTime).toLocaleString());
+  });
+
+  it('keeps the server text when the datetime does not parse', () => {
+    const time = { dateTime: 'garbage', textContent: SERVER_TEXT, title: '' };
+    loadWithTimes([time]);
+    assert.equal(time.textContent, SERVER_TEXT);
+    assert.equal(time.title, '');
   });
 });

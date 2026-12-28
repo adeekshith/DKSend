@@ -70,6 +70,23 @@ test.describe('narrow viewport', () => {
     await expectNoSidewaysScroll(page, 'download page');
   });
 
+  test('a text page with a long name and long lines does not scroll sideways, wrapped or not', async ({ page }) => {
+    const name = 'a-very-long-filename-with-no-spaces-to-break-on-anywhere-at-all.log';
+    const text = Array.from({ length: 40 }, (_, i) => `${i} ${'w'.repeat(300)}\n`).join('');
+    const upload = await page.request.put(`/?name=${name}`, { data: text });
+    await page.goto((await upload.json()).download_page_url);
+    await expectNoSidewaysScroll(page, 'text page, wrapped');
+
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    await wrap.click();
+    await expect(wrap).toHaveAttribute('aria-pressed', 'false');
+    await expectNoSidewaysScroll(page, 'text page, unwrapped');
+
+    await page.getByText('Share and verify').click();
+    await expect(page.locator('.qr-block svg')).toBeVisible();
+    await expectNoSidewaysScroll(page, 'text page, share section open');
+  });
+
   test('the 404 page does not scroll sideways', async ({ page }) => {
     await page.goto('/definitely-not-a-code');
     await expectNoSidewaysScroll(page, '404 page');

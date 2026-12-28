@@ -34,6 +34,22 @@ async function computed(page: Page, selector: string, prop: string): Promise<str
   );
 }
 
+// Paints a computed colour to read it back as rgb(): color-mix() computes to
+// color(srgb 0..1 …), which luminance() would misread as 0..255 channels.
+async function paintedColor(page: Page, selector: string, prop: string, pseudo?: string): Promise<string> {
+  return page.evaluate(
+    ([sel, name, pseudoElt]) => {
+      const value = getComputedStyle(document.querySelector(sel)!, pseudoElt).getPropertyValue(name);
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      ctx.fillStyle = value;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+      return `rgb(${r}, ${g}, ${b})`;
+    },
+    [selector, prop, pseudo ?? null] as const,
+  );
+}
+
 for (const colorScheme of ['light', 'dark'] as const) {
   test.describe(`${colorScheme} mode`, () => {
     test.use({ colorScheme });
@@ -82,6 +98,34 @@ for (const colorScheme of ['light', 'dark'] as const) {
         ratio,
         `${colorScheme}: selected tab ${fg} on ${bg} is ${ratio.toFixed(2)}:1`,
       ).toBeGreaterThanOrEqual(4.5);
+    });
+
+    test('the text preview, its toolbar and the share summary are readable', async ({ page }) => {
+      const text = Array.from({ length: 200 }, (_, i) => `line ${i + 1}\n`).join('');
+      const upload = await page.request.put('/?name=contrast.txt', { data: text });
+      await page.goto((await upload.json()).download_page_url);
+      await expect(page.locator('[data-expand]')).toBeVisible();
+      const surface = await paintedColor(page, '.content-block', 'background-color');
+      const card = await paintedColor(page, '.download-card', 'background-color');
+      const wrapButton = await paintedColor(page, '[data-wrap-toggle]', 'background-color');
+      // [what, text colour, the background it sits on]
+      const pairs = [
+        ['preview text', await paintedColor(page, '#file-contents', 'color'), surface],
+        ['line numbers', await paintedColor(page, '#file-contents .ln', 'color', '::before'), surface],
+        ['toolbar line count', await paintedColor(page, '.content-block > .content-head > span', 'color'), surface],
+        ['Wrap button', await paintedColor(page, '[data-wrap-toggle]', 'color'), wrapButton],
+        ['Show all', await paintedColor(page, '[data-expand]', 'color'), surface],
+        ['share summary', await paintedColor(page, '.share > summary', 'color'), card],
+        ['share summary hint', await paintedColor(page, '.share .hint', 'color'), card],
+      ];
+      for (const [what, fg, bg] of pairs) {
+        const ratio = contrast(fg, bg);
+        expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`)
+          .toBeGreaterThanOrEqual(4.5);
+      }
+      if (colorScheme === 'light') {
+        expect(luminance(surface), `a light page should not get a dark block: ${surface}`).toBeGreaterThan(0.8);
+      }
     });
 
     test('body text is readable on the page background', async ({ page }) => {

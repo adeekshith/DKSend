@@ -508,6 +508,26 @@
   }
 
   /* --- download page ------------------------------------------------------- */
+  .download-card {
+    text-align: left;
+  }
+
+  .file-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px 24px;
+  }
+
+  .file-head .file-meta {
+    min-width: 0;
+  }
+
+  .file-head .actions {
+    flex: none;
+    margin: 0;
+  }
+
   .file-meta h2 {
     margin: 0 0 8px;
     font-size: 28px;
@@ -538,11 +558,6 @@
     overflow: auto;
   }
 
-  .content-block {
-    margin-top: 20px;
-    text-align: left;
-  }
-
   .content-head {
     display: flex;
     align-items: center;
@@ -551,18 +566,131 @@
     margin-bottom: 8px;
   }
 
-  .content-block pre {
-    margin: 0;
-    background: var(--code-bg);
-    color: var(--code-ink);
-    padding: 16px;
+  /* A light surface in light mode, unlike the always-dark --code-bg, so the
+     file no longer reads as one more command block. */
+  .content-block {
+    margin-top: 20px;
+    background: color-mix(in srgb, var(--card), var(--ink) 4%);
+    border: 1px solid var(--stroke);
     border-radius: 12px;
-    max-height: 420px;
+  }
+
+  .content-block > .content-head {
+    margin: 0;
+    padding: 6px 8px 6px 14px;
+    border-bottom: 1px solid var(--stroke);
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .text-body {
+    --digits: 0;
+    --gutter: calc(var(--digits) * 1ch + 2ch);
+    margin: 0;
+    padding: 12px 14px;
+    max-height: 60vh;
     overflow: auto;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 13px;
+    line-height: 1.5;
+    counter-reset: line;
+  }
+
+  .text-body.nowrap {
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+
+  .text-body.expanded {
+    max-height: none;
+  }
+
+  /* An attribute per width rather than an inline style, which a strict CSP
+     would block. */
+  .text-body[data-digits="1"] { --digits: 1; }
+  .text-body[data-digits="2"] { --digits: 2; }
+  .text-body[data-digits="3"] { --digits: 3; }
+  .text-body[data-digits="4"] { --digits: 4; }
+  .text-body[data-digits="5"] { --digits: 5; }
+  .text-body[data-digits="6"] { --digits: 6; }
+
+  /* The left padding is a hanging indent: wrapped lines stay right of the
+     numbers. The numbers are generated content, so they are never selected,
+     copied or part of textContent. */
+  .ln {
+    display: block;
+    position: relative;
+    padding-left: var(--gutter);
+  }
+
+  .ln::before {
+    counter-increment: line;
+    content: counter(line);
+    position: absolute;
+    left: 0;
+    width: calc(var(--digits) * 1ch);
+    text-align: right;
+    color: var(--muted);
+    user-select: none;
+  }
+
+  .text-expand {
+    width: 100%;
+    padding: 8px;
+    border: 0;
+    border-top: 1px solid var(--stroke);
+    border-radius: 0 0 12px 12px;
+    background: transparent;
+    color: var(--link);
+    font-size: 14px;
+  }
+
+  .text-expand:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--card), var(--ink) 8%);
+    border-color: var(--stroke);
+  }
+
+  /* Quiet by design: the share tools are one click away, not the page. */
+  .share {
+    margin-top: 20px;
+    border-top: 1px solid var(--stroke);
+  }
+
+  .share > summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding: 16px 0 4px;
+    list-style: none;
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  .share > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .share > summary::before {
+    content: "";
+    align-self: center;
+    width: 0.4em;
+    height: 0.4em;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+  }
+
+  .share[open] > summary::before {
+    transform: rotate(45deg);
+  }
+
+  .share .hint {
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--muted);
   }
 
   .file-card {
@@ -673,8 +801,7 @@
     font-weight: 600;
   }
 
-  .result h3,
-  .file-meta {
+  .result h3 {
     text-align: center;
   }
 
@@ -684,6 +811,15 @@
        the page sideways. */
     .row {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    .file-head {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .file-head .actions > * {
+      flex: 1;
     }
 
     .link-row {
@@ -699,8 +835,11 @@
 }
 
 @layer utilities {
+  /* [hidden] restates the UA rule, which loses to any author display such as
+     the inline-flex on every button. */
   .result.hidden,
-  .hidden {
+  .hidden,
+  [hidden] {
     display: none;
   }
 

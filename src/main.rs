@@ -7,7 +7,7 @@ use axum::{
     Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures_util::StreamExt;
 use rand::{distr::Alphanumeric, RngExt};
 use serde::Serialize;
@@ -2340,16 +2340,50 @@ struct DeleteTemplate {
 
 #[derive(askama::Template)]
 #[template(path = "download.html")]
-struct DownloadTemplate {
+struct DownloadTemplate<'a> {
     chrome: PageChrome,
     filename: String,
     size: String,
     created_at: String,
+    created_at_utc: String,
     expires_in: String,
     download_url: String,
     download_page_url: String,
     sha256_hex: String,
-    inline_text: Option<String>,
+    preview: Option<TextPreview<'a>>,
+}
+
+// Past this many lines the preview is one plain block: a file of newlines
+// under INLINE_TEXT_LIMIT would otherwise render megabytes of per-line spans.
+const MAX_NUMBERED_LINES: usize = 5_000;
+
+struct TextPreview<'a> {
+    text: &'a str,
+    line_count: usize,
+    // Each line keeps its own newline, so the spans concatenate back to `text`
+    // and the copy button, which reads textContent, copies the upload as is.
+    lines: Option<Vec<&'a str>>,
+    gutter_digits: u32,
+}
+
+impl<'a> TextPreview<'a> {
+    fn new(text: &'a str) -> Self {
+        let line_count = text.split_inclusive('\n').count();
+        TextPreview {
+            text,
+            line_count,
+            lines: (line_count <= MAX_NUMBERED_LINES)
+                .then(|| text.split_inclusive('\n').collect()),
+            gutter_digits: line_count.max(1).ilog10() + 1,
+        }
+    }
+
+    fn line_label(&self) -> String {
+        match self.line_count {
+            1 => "1 line".to_string(),
+            count => format!("{count} lines"),
+        }
+    }
 }
 
 fn render_upload_page(config: &AppConfig, base_url: &str) -> String {
@@ -2435,7 +2469,8 @@ fn render_download_page(
         chrome: PageChrome::new(config),
         filename: record.original_filename.clone(),
         size: human_size(record.size_bytes),
-        created_at: record.created_at.to_rfc3339(),
+        created_at: record.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        created_at_utc: record.created_at.format("%-d %b %Y, %H:%M UTC").to_string(),
         expires_in: format_duration(record.expires_at - Utc::now()),
         download_url: format!("{base_url}/raw/{}/{}", record.code, encoded),
         download_page_url: format!("{base_url}/{}", record.code),
@@ -2443,7 +2478,7 @@ fn render_download_page(
         // The template escapes the text into a <pre>; the copy button reads it
         // back from the element via data-copy-from, so the content is never
         // duplicated into an attribute.
-        inline_text: inline.map(str::to_string),
+        preview: inline.map(TextPreview::new),
     }
     .render_page()
 }
@@ -2925,6 +2960,191 @@ mod tests {
         assert!(!html.contains("content-block"), "text over the cap must not render inline");
     }
 
+    fn sample_record(name: &str, size_bytes: u64) -> UploadRecord {
+        UploadRecord {
+            code: "abc".to_string(),
+            original_filename: name.to_string(),
+            size_bytes,
+            sha256_hex: String::new(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+            delete_token: String::new(),
+        }
+    }
+
+    fn text_page(text: &str) -> String {
+        let config = test_config(PathBuf::from("./data"));
+        let record = sample_record("t.txt", text.len() as u64);
+        render_download_page(&record, "https://example.com", Some(text), &config)
+    }
+
+    // The raw markup inside #file-contents.
+    fn preview_markup(html: &str) -> &str {
+        let pre = &html[html.find(r#"<pre id="file-contents""#).expect("a text preview")..];
+        &pre[pre.find('>').unwrap() + 1..pre.find("</pre>").unwrap()]
+    }
+
+    fn decode_entities(markup: &str) -> String {
+        let mut text = String::new();
+        let mut rest = markup;
+        while let Some(amp) = rest.find('&') {
+            text.push_str(&rest[..amp]);
+            let semi = amp + rest[amp..].find(';').expect("an entity ends with ;");
+            let decoded = match &rest[amp + 1..semi] {
+                "lt" => '<',
+                "gt" => '>',
+                "amp" => '&',
+                "quot" => '"',
+                "apos" => '\'',
+                numeric => numeric
+                    .strip_prefix('#')
+                    .and_then(|n| n.parse().ok())
+                    .and_then(char::from_u32)
+                    .expect("a known entity"),
+            };
+            text.push(decoded);
+            rest = &rest[semi + 1..];
+        }
+        text.push_str(rest);
+        text
+    }
+
+    // The preview's text as a browser parses it: span tags dropped, entities
+    // decoded, and the one newline the parser drops straight after <pre>.
+    fn preview_text(html: &str) -> String {
+        let markup = preview_markup(html);
+        let markup = markup.strip_prefix('\n').unwrap_or(markup);
+        decode_entities(&markup.replace(r#"<span class="ln">"#, "").replace("</span>", ""))
+    }
+
+    #[test]
+    fn text_preview_splits_lines_keeping_each_newline() {
+        let long_line = "y".repeat(100_000);
+        let cases: [(&str, &[&str]); 9] = [
+            ("", &[]),
+            ("one", &["one"]),
+            ("one\n", &["one\n"]),
+            ("one\n\n\n\nfive", &["one\n", "\n", "\n", "\n", "five"]),
+            ("\n\n", &["\n", "\n"]),
+            ("one\r\ntwo\r\n", &["one\r\n", "two\r\n"]),
+            ("\tcol\tcol\n", &["\tcol\tcol\n"]),
+            ("café\n東京\n🚀", &["café\n", "東京\n", "🚀"]),
+            (&long_line, &[&long_line]),
+        ];
+        for (text, expected) in cases {
+            let preview = TextPreview::new(text);
+            assert_eq!(preview.line_count, expected.len(), "line count of {text:.20?}");
+            let lines = preview.lines.expect("short text is numbered");
+            assert_eq!(lines, expected, "split of {text:.20?}");
+            assert_eq!(lines.concat(), text, "the lines must concatenate back to the upload");
+        }
+    }
+
+    // Copy text reads #file-contents' textContent, so the rendered preview has
+    // to parse back to exactly the upload.
+    #[test]
+    fn preview_reads_back_as_the_upload() {
+        let long_line = format!("{}\n", "y".repeat(100_000));
+        let cases = [
+            "",
+            "one line, no newline",
+            "trailing newline\n",
+            "\nstarts blank\n\n\n\nafter three blank lines\n",
+            "crlf\r\nlines\r\n",
+            "\ttab\tseparated\n",
+            "café, 東京, 🚀\n",
+            &long_line,
+            "<script>alert(\"x\")</script>\n&amp; 'quoted'\n",
+        ];
+        for text in cases {
+            let html = text_page(text);
+            assert_eq!(preview_text(&html), text, "round trip of {text:.30?}");
+        }
+    }
+
+    #[test]
+    fn preview_escapes_markup_inside_each_line() {
+        let line = "<script>alert(\"x\")</script> &amp; 'q'\n";
+        let html = text_page(line);
+        let span = preview_markup(&html)
+            .strip_prefix(r#"<span class="ln">"#)
+            .and_then(|rest| rest.strip_suffix("</span>"))
+            .expect("one span for one line");
+        assert!(
+            !span.contains(['<', '>', '"', '\'']),
+            "markup characters must be escaped in the span: {span}"
+        );
+        assert_eq!(decode_entities(span), line, "&amp; must not decode to a bare &");
+    }
+
+    #[test]
+    fn gutter_widens_with_the_last_line_number() {
+        let cases = [(1, 1), (9, 1), (10, 2), (99, 2), (100, 3), (999, 3), (1_000, 4), (MAX_NUMBERED_LINES, 4)];
+        for (count, digits) in cases {
+            let html = text_page(&"x\n".repeat(count));
+            assert!(
+                html.contains(&format!(r#"data-digits="{digits}""#)),
+                "{count} lines need a {digits}-digit gutter"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_numbers_lines_up_to_the_cap_and_no_further() {
+        let at_cap = "x\n".repeat(MAX_NUMBERED_LINES);
+        let html = text_page(&at_cap);
+        assert_eq!(html.matches(r#"<span class="ln">"#).count(), MAX_NUMBERED_LINES);
+        assert_eq!(preview_text(&html), at_cap);
+
+        let over = format!("\n{}", "x\n".repeat(MAX_NUMBERED_LINES));
+        let html = text_page(&over);
+        assert!(html.contains(">5001 lines<"), "the count is still exact");
+        assert!(!html.contains(r#"class="ln""#), "no per-line spans past the cap");
+        assert!(!html.contains("data-digits"), "and no gutter");
+        assert_eq!(preview_text(&html), over, "the text is complete, leading blank line included");
+    }
+
+    #[test]
+    fn download_page_states_the_line_count() {
+        for (text, label) in [("", "0 lines"), ("single", "1 line"), ("one\n\nthree\n", "3 lines")] {
+            let html = text_page(text);
+            assert!(html.contains(&format!(">{label}<")), "{text:?} reads {label}");
+            assert!(html.contains(&format!(">Show all {label}<")), "and Show all says so");
+        }
+    }
+
+    #[tokio::test]
+    async fn share_details_fold_away_only_under_a_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        let text = download_page_html(&state, "note.txt", b"hello".to_vec()).await;
+        assert!(text.contains(r#"<details class="share">"#), "closed under a text preview");
+        assert!(text.contains(">Copy text<"));
+
+        let binary = download_page_html(&state, "blob.bin", vec![0x00, 0x01]).await;
+        assert!(binary.contains(r#"<details class="share" open>"#), "open with no preview");
+        assert!(!binary.contains("Copy text"), "nothing to copy from a binary file");
+
+        state.config.max_file_size = INLINE_TEXT_LIMIT + 1024;
+        let big = vec![b'a'; (INLINE_TEXT_LIMIT + 1) as usize];
+        let big = download_page_html(&state, "big.txt", big).await;
+        assert!(!big.contains("content-block"), "too big to preview");
+        assert!(big.contains(r#"<details class="share" open>"#), "so the share section is open");
+        assert!(!big.contains("Copy text"));
+    }
+
+    #[test]
+    fn download_page_shows_a_readable_upload_time() {
+        let mut record = sample_record("when.txt", 5);
+        record.created_at = "2026-01-05T09:07:30.123456789Z".parse().unwrap();
+        let config = test_config(PathBuf::from("./data"));
+        let html = render_download_page(&record, "https://example.com", None, &config);
+        assert!(
+            html.contains(r#"<time datetime="2026-01-05T09:07:30Z">5 Jan 2026, 09:07 UTC</time>"#),
+            "machine-readable datetime with a readable UTC fallback"
+        );
+    }
+
     // A chunked upload as `curl -T -` sends it: no Content-Length header.
     fn piped_put(path: &str, chunks: &[&'static str]) -> Request<Body> {
         let chunks: Vec<Result<&'static str, std::io::Error>> =
@@ -3096,7 +3316,7 @@ mod tests {
             .await
             .unwrap();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&bytes).contains(">delete me</pre>"));
+        assert!(String::from_utf8_lossy(&bytes).contains(r#"<span class="ln">delete me</span></pre>"#));
 
         let response = test_app(state.clone())
             .oneshot(Request::delete(format!("/{code}?token={token}")).body(Body::empty()).unwrap())
