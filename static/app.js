@@ -73,13 +73,16 @@ for (const el of qrHosts) {
   el.innerHTML = qrSvgTag(el.getAttribute('data-qr'));
 }
 
-// Download page: the upload time arrives as UTC text; show it relative, with
-// the local time on hover.
 const relativeTime = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
 const TIME_UNITS = [['day', 86400], ['hour', 3600], ['minute', 60]];
 
-const timeAgo = (date) => {
-  const seconds = (Date.now() - date.getTime()) / 1000;
+// "5 minutes ago" for a time before `now`; a time after it (clock skew) is
+// "just now", and an invalid date is null so the caller keeps its own text.
+const relativeTimeText = (then, now) => {
+  const seconds = (now - then) / 1000;
+  if (Number.isNaN(seconds)) {
+    return null;
+  }
   const unit = TIME_UNITS.find(([, size]) => seconds >= size);
   if (!unit) {
     return 'just now';
@@ -88,11 +91,14 @@ const timeAgo = (date) => {
   return relativeTime.format(-Math.floor(seconds / size), name);
 };
 
+// Download page: the upload time arrives as UTC text; show it relative, with
+// the local time on hover.
 for (const time of document.querySelectorAll?.('time[datetime]') || []) {
-  const date = new Date(time.dateTime);
-  if (!Number.isNaN(date.getTime())) {
-    time.title = date.toLocaleString();
-    time.textContent = timeAgo(date);
+  const uploaded = new Date(time.dateTime);
+  const text = relativeTimeText(uploaded, Date.now());
+  if (text) {
+    time.title = uploaded.toLocaleString();
+    time.textContent = text;
   }
 }
 

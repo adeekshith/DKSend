@@ -7,127 +7,236 @@ async function share(page: Page, name: string, body: string | Buffer): Promise<s
   return (await response.json()).download_page_url;
 }
 
-// Starts with a blank line, which a bare <pre> would swallow, and keeps runs
-// of blank lines, indentation and markup.
-const NOTE = '\nfirst line\n\n  indented, after a blank line\n\n\nlast line <b>kept</b>\n';
+// Seven lines and no digits, so a digit in copied text is a leaked line
+// number. It starts with a blank line (a bare <pre> swallows one) and has a
+// run of blank lines, a tab, non-ASCII, markup and a trailing newline.
+const NOTE = '\nfirst line\n\n\tafter a tab: café, 東京, 🚀\n\n\nlast line <b>kept</b> & "quoted"\n';
+const NOTE_LINES = 7;
 
 const longLog = (lines: number) =>
   Array.from({ length: lines }, (_, i) => `entry ${i + 1} ${'x'.repeat(i % 7 ? 20 : 400)}\n`).join('');
 
-const isClipped = (page: Page) =>
-  page.locator('#file-contents').evaluate((el) => el.scrollHeight > el.clientHeight);
+const preview = (page: Page) => page.locator('#file-contents');
+const isClipped = (page: Page) => preview(page).evaluate((el) => el.scrollHeight > el.clientHeight);
+const scrollsSideways = (page: Page) => preview(page).evaluate((el) => el.scrollWidth > el.clientWidth);
+const pageScrollsSideways = (page: Page) =>
+  page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+const clipboard = (page: Page) => page.evaluate(() => navigator.clipboard.readText());
 
-test('Copy text copies exactly the uploaded text', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  await page.goto(await share(page, 'note.txt', NOTE));
-  // Not by name: the name changes to Copied! on click
-  const copy = page.locator('[data-copy-from="#file-contents"]');
-  await expect(copy).toHaveText('Copy text');
-  await copy.click();
-  await expect(copy).toHaveText('Copied!');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(NOTE);
-});
-
-test('line numbers stay out of selected and copied text', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  await page.goto(await share(page, 'select.txt', NOTE));
-  await expect(page.locator('#file-contents .ln')).toHaveCount(7);
-  expect(
-    await page.locator('#file-contents .ln').first().evaluate((el) => getComputedStyle(el, '::before').content),
-  ).toBe('counter(line)');
-
-  const selected = await page.evaluate(() => {
-    const range = document.createRange();
-    range.selectNodeContents(document.getElementById('file-contents')!);
-    getSelection()!.removeAllRanges();
-    getSelection()!.addRange(range);
-    return getSelection()!.toString();
-  });
-  // Chromium leaves a block's last newline out of a selection, bare <pre> or
-  // not, so everything but that must survive: no numbers, no extra newlines.
-  const selectable = NOTE.replace(/\n$/, '');
-  expect(selected).toBe(selectable);
-  await page.keyboard.press('ControlOrMeta+C');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(selectable);
-});
-
-test('blank lines keep the height of a line', async ({ page }) => {
-  await page.goto(await share(page, 'blank.txt', NOTE));
-  const heights = await page
-    .locator('#file-contents .ln')
-    .evaluateAll((lines) => lines.map((line) => Math.round(line.getBoundingClientRect().height)));
-  expect(heights[0]).toBeGreaterThan(0);
-  expect(new Set(heights), `line heights: ${heights}`).toEqual(new Set([heights[0]]));
-});
-
-test('wrapped lines stay right of the line numbers', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(await share(page, 'wrapped.txt', `${'w'.repeat(300)}\n`));
-  const { lefts, textStart } = await page.locator('#file-contents .ln').evaluate((line) => {
+// How a numbered line lays out: the visual lines its text takes, their left
+// edges, and where the text area starts, right of the gutter. Zero-width boxes
+// (the trailing newline) are not text.
+const lineLayout = (page: Page, nth: number) =>
+  page.locator('#file-contents .ln').nth(nth).evaluate((line) => {
     const range = document.createRange();
     range.selectNodeContents(line);
+    const boxes = Array.from(range.getClientRects()).filter((rect) => rect.width > 0);
     return {
-      lefts: Array.from(range.getClientRects()).map((rect) => rect.left),
+      visualLines: new Set(boxes.map((rect) => Math.round(rect.top))).size,
+      lefts: boxes.map((rect) => rect.left),
       textStart: line.getBoundingClientRect().left + parseFloat(getComputedStyle(line).paddingLeft),
     };
   });
-  expect(lefts.length, 'the line should wrap at this width').toBeGreaterThan(1);
-  for (const left of lefts) {
-    expect(left).toBeGreaterThanOrEqual(textStart - 0.5);
-  }
+
+test.describe('Copy text', () => {
+  test.beforeEach(async ({ context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  });
+
+  test('copies exactly the uploaded text', async ({ page }) => {
+    await page.goto(await share(page, 'note.txt', NOTE));
+    // Not by name: the name changes to Copied! on click
+    const copy = page.locator('[data-copy-from="#file-contents"]');
+    await expect(copy).toHaveText('Copy text');
+    await copy.click();
+    await expect(copy).toHaveText('Copied!');
+    expect(await clipboard(page)).toBe(NOTE);
+  });
+
+  // Chromium leaves a block's last newline out of a selection, bare <pre> or
+  // not, so everything but that has to survive.
+  const SELECTABLE = NOTE.replace(/\n$/, '');
+
+  test('selecting the whole preview leaves out the line numbers', async ({ page }) => {
+    await page.goto(await share(page, 'select.txt', NOTE));
+    await expect(page.locator('#file-contents .ln')).toHaveCount(NOTE_LINES);
+    const selected = await preview(page).evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(range);
+      return getSelection()!.toString();
+    });
+    expect(selected).toBe(SELECTABLE);
+    await page.keyboard.press('ControlOrMeta+C');
+    expect(await clipboard(page)).toBe(SELECTABLE);
+  });
+
+  test('a mouse selection copied with the keyboard carries no line numbers', async ({ page }) => {
+    await page.goto(await share(page, 'drag.txt', NOTE));
+    const box = (await preview(page).boundingBox())!;
+    await page.mouse.move(box.x + 2, box.y + 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width - 2, box.y + box.height - 2, { steps: 10 });
+    await page.mouse.up();
+    await page.keyboard.press('ControlOrMeta+C');
+    const copied = await clipboard(page);
+    expect(copied).not.toMatch(/\d/);
+    expect(copied).toBe(SELECTABLE);
+  });
+
+  test('blank lines keep the height of a line', async ({ page }) => {
+    await page.goto(await share(page, 'blank.txt', NOTE));
+    const heights = await page
+      .locator('#file-contents .ln')
+      .evaluateAll((lines) => lines.map((line) => Math.round(line.getBoundingClientRect().height)));
+    expect(heights).toHaveLength(NOTE_LINES);
+    expect(heights[0]).toBeGreaterThan(0);
+    expect(new Set(heights), `line heights: ${heights}`).toEqual(new Set([heights[0]]));
+  });
 });
 
-test('Wrap toggles wrapping and its pressed state', async ({ page }) => {
-  await page.goto(await share(page, 'wide.txt', `short\n${'y'.repeat(2000)}\n`));
-  const wrap = page.getByRole('button', { name: 'Wrap' });
-  const scrollsSideways = () =>
-    page.locator('#file-contents').evaluate((el) => el.scrollWidth > el.clientWidth);
+test.describe('Wrap', () => {
+  const WIDE = `short\n${'y'.repeat(2000)}\n`;
 
-  await expect(wrap).toHaveAttribute('aria-pressed', 'true');
-  expect(await scrollsSideways()).toBe(false);
-  await wrap.click();
-  await expect(wrap).toHaveAttribute('aria-pressed', 'false');
-  expect(await scrollsSideways()).toBe(true);
-  await wrap.click();
-  await expect(wrap).toHaveAttribute('aria-pressed', 'true');
-  expect(await scrollsSideways()).toBe(false);
+  test('wraps by default and toggles with aria-pressed', async ({ page }) => {
+    await page.goto(await share(page, 'wide.txt', WIDE));
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    await expect(wrap).toHaveAttribute('aria-pressed', 'true');
+    expect(await scrollsSideways(page)).toBe(false);
+    await wrap.click();
+    await expect(wrap).toHaveAttribute('aria-pressed', 'false');
+    await expect.poll(() => scrollsSideways(page)).toBe(true);
+    await wrap.click();
+    await expect(wrap).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(() => scrollsSideways(page)).toBe(false);
+  });
+
+  test('is reachable with Tab and toggles with Space and Enter', async ({ page }) => {
+    await page.goto(await share(page, 'keys.txt', WIDE));
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    await page.getByRole('link', { name: 'Download' }).focus();
+    await page.keyboard.press('Tab');
+    await expect(wrap).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(wrap).toHaveAttribute('aria-pressed', 'false');
+    await page.keyboard.press('Enter');
+    await expect(wrap).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test.describe('on a phone', () => {
+    test.use({ viewport: { width: 390, height: 844 } });
+
+    test('wrapped lines stay right of the line numbers', async ({ page }) => {
+      await page.goto(await share(page, 'wrapped.txt', WIDE));
+      const { visualLines, lefts, textStart } = await lineLayout(page, 1);
+      expect(visualLines, 'the long line should wrap at this width').toBeGreaterThan(1);
+      for (const left of lefts) {
+        expect(left).toBeGreaterThanOrEqual(textStart - 0.5);
+      }
+    });
+
+    test('off, a long line stays one line and scrolls inside the preview, not the page', async ({ page }) => {
+      await page.goto(await share(page, 'unwrapped.txt', WIDE));
+      await page.getByRole('button', { name: 'Wrap' }).click();
+      await expect.poll(async () => (await lineLayout(page, 1)).visualLines).toBe(1);
+      expect(await scrollsSideways(page)).toBe(true);
+      expect(await pageScrollsSideways(page)).toBe(false);
+    });
+  });
 });
 
-test('Show all appears only for text taller than the preview', async ({ page }) => {
-  await page.goto(await share(page, 'short.txt', NOTE));
-  // The Wrap button shows once app.js has run, so the hidden check is not vacuous
-  await expect(page.getByRole('button', { name: 'Wrap' })).toBeVisible();
-  await expect(page.locator('[data-expand]')).toBeHidden();
+test.describe('Show all', () => {
+  test('is absent for text that fits', async ({ page }) => {
+    await page.goto(await share(page, 'short.txt', NOTE));
+    // Wrap shows once app.js has run, so the hidden check is not vacuous
+    await expect(page.getByRole('button', { name: 'Wrap' })).toBeVisible();
+    await expect(page.locator('[data-expand]')).toBeHidden();
+    expect(await isClipped(page)).toBe(false);
+  });
 
-  await page.goto(await share(page, 'long.log', longLog(200)));
-  const box = await page.locator('#file-contents').boundingBox();
-  expect(box!.height).toBeLessThanOrEqual(page.viewportSize()!.height * 0.6 + 1);
-  expect(await isClipped(page)).toBe(true);
+  test('lifts the height cap for long text and puts it back', async ({ page }) => {
+    await page.goto(await share(page, 'long.log', longLog(200)));
+    const cap = page.viewportSize()!.height * 0.6;
+    const height = async () => (await preview(page).boundingBox())!.height;
+    expect(await height()).toBeLessThanOrEqual(cap + 1);
+    expect(await isClipped(page)).toBe(true);
 
-  const showAll = page.getByRole('button', { name: 'Show all 200 lines' });
-  await expect(showAll).toHaveAttribute('aria-expanded', 'false');
-  await showAll.click();
-  const showLess = page.getByRole('button', { name: 'Show less' });
-  await expect(showLess).toHaveAttribute('aria-expanded', 'true');
-  expect(await isClipped(page)).toBe(false);
-  await showLess.click();
-  await expect(showAll).toBeVisible();
-  expect(await isClipped(page)).toBe(true);
+    const showAll = page.getByRole('button', { name: 'Show all 200 lines' });
+    await expect(showAll).toHaveAttribute('aria-expanded', 'false');
+    await showAll.click();
+    const showLess = page.getByRole('button', { name: 'Show less' });
+    await expect(showLess).toHaveAttribute('aria-expanded', 'true');
+    await expect.poll(() => isClipped(page)).toBe(false);
+    expect(await height()).toBeGreaterThan(cap);
+
+    await showLess.click();
+    await expect(showAll).toHaveAttribute('aria-expanded', 'false');
+    await expect.poll(() => isClipped(page)).toBe(true);
+    expect(await height()).toBeLessThanOrEqual(cap + 1);
+  });
+
+  test('keeps focus on the toggle, in view, from the keyboard', async ({ page }) => {
+    await page.goto(await share(page, 'focus.log', longLog(200)));
+    const toggle = page.locator('[data-expand]');
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    await expect(toggle).toHaveText('Show less');
+    await expect(toggle).toBeFocused();
+    await toggle.scrollIntoViewIfNeeded();
+    await page.keyboard.press('Enter');
+    await expect(toggle).toHaveText('Show all 200 lines');
+    await expect(toggle).toBeFocused();
+    await expect(toggle).toBeInViewport();
+  });
 });
 
-test('the share section is closed on text pages and open on binary ones', async ({ page }) => {
-  await page.goto(await share(page, 'note.txt', NOTE));
-  const section = page.locator('details.share');
-  await expect(section).not.toHaveAttribute('open');
-  await expect(page.locator('.qr-block')).toBeHidden();
-  await page.getByText('Share and verify').click();
-  await expect(section).toHaveAttribute('open', '');
-  await expect(page.locator('.qr-block svg')).toBeVisible();
+test.describe('Share and verify', () => {
+  test('is closed on a text page and open on a binary page', async ({ page }) => {
+    await page.goto(await share(page, 'note.txt', NOTE));
+    await expect(page.locator('details.share')).not.toHaveAttribute('open');
+    await expect(page.locator('.qr-block')).toBeHidden();
 
-  await page.goto(await share(page, 'blob.bin', Buffer.from([0x00, 0x01, 0x02, 0xff])));
-  await expect(page.locator('details.share')).toHaveAttribute('open', '');
-  await expect(page.locator('#file-contents')).toHaveCount(0);
-  await expect(page.locator('.qr-block svg')).toBeVisible();
+    await page.goto(await share(page, 'blob.bin', Buffer.from([0x00, 0x01, 0x02, 0xff])));
+    await expect(page.locator('details.share')).toHaveAttribute('open', '');
+    await expect(preview(page)).toHaveCount(0);
+    await expect(page.locator('.qr-block svg')).toBeVisible();
+  });
+
+  test('opens and closes from the keyboard', async ({ page }) => {
+    await page.goto(await share(page, 'keys.txt', NOTE));
+    const section = page.locator('details.share');
+    await page.locator('details.share > summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(section).toHaveAttribute('open', '');
+    await expect(page.locator('.qr-block svg')).toBeVisible();
+    await page.keyboard.press('Space');
+    await expect(section).not.toHaveAttribute('open');
+  });
+
+  test('once opened, its QR and every copy button work', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.goto(await share(page, 'tools.txt', NOTE));
+    await page.getByText('Share and verify').click();
+    await expect(page.locator('.qr-block svg')).toBeVisible();
+
+    const rows = page.locator('.share .link-row');
+    await expect(rows).toHaveCount(3);
+    for (let i = 0; i < 3; i++) {
+      const value = await rows.nth(i).locator('input').inputValue();
+      const copy = rows.nth(i).locator('button');
+      await copy.click();
+      await expect(copy).toHaveText('Copied!');
+      expect(await clipboard(page)).toBe(value);
+    }
+    const rawUrl = await rows.nth(1).locator('input').inputValue();
+    expect((await (await page.request.get(rawUrl)).text())).toBe(NOTE);
+
+    const curlCopy = page.locator('[data-copy-from="#curl-command"]');
+    await curlCopy.click();
+    await expect(curlCopy).toHaveText('Copied!');
+    expect(await clipboard(page)).toBe(`curl -fLOJ '${rawUrl}'`);
+  });
 });
 
 test('the upload time reads as relative, with the local time on hover', async ({ page }) => {
@@ -143,33 +252,54 @@ test('past 5,000 lines the preview is unnumbered but still exact', async ({ page
   await page.goto(await share(page, 'huge.txt', text));
   await expect(page.locator('.content-block .content-head')).toContainText('5002 lines');
   await expect(page.locator('#file-contents .ln')).toHaveCount(0);
-  expect(await page.locator('#file-contents').evaluate((el) => el.textContent)).toBe(text);
+  expect(await preview(page).evaluate((el) => el.textContent)).toBe(text);
 });
 
-test('the actions sit beside the filename, and under it on a phone', async ({ page }) => {
-  const url = await share(page, 'layout.txt', NOTE);
-  await page.goto(url);
+test('the actions sit beside the filename, and stack under it below 720px', async ({ page }) => {
+  await page.goto(await share(page, 'layout.txt', NOTE));
+  const download = page.getByRole('link', { name: 'Download' });
   const heading = (await page.locator('.file-head h2').boundingBox())!;
-  let download = (await page.getByRole('link', { name: 'Download' }).boundingBox())!;
-  expect(download.y, 'same row as the filename').toBeLessThan(heading.y + heading.height);
+  expect((await download.boundingBox())!.y, 'same row as the filename').toBeLessThan(heading.y + heading.height);
 
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 700, height: 844 });
   const meta = (await page.locator('.file-meta').boundingBox())!;
   const actions = (await page.locator('.file-head .actions').boundingBox())!;
   const head = (await page.locator('.file-head').boundingBox())!;
-  download = (await page.getByRole('link', { name: 'Download' }).boundingBox())!;
-  expect(download.y, 'below the filename and meta line').toBeGreaterThanOrEqual(meta.y + meta.height);
+  expect((await download.boundingBox())!.y, 'below the filename and meta line').toBeGreaterThanOrEqual(
+    meta.y + meta.height,
+  );
   expect(actions.width, 'full width').toBeCloseTo(head.width, 0);
 });
 
 test.describe('without JavaScript', () => {
   test.use({ javaScriptEnabled: false });
 
+  test('the text, its line numbers and the UTC time still render', async ({ page }) => {
+    await page.goto(await share(page, 'nojs.txt', NOTE));
+    expect(await preview(page).evaluate((el) => el.textContent)).toBe(NOTE);
+    const lines = page.locator('#file-contents .ln');
+    await expect(lines).toHaveCount(NOTE_LINES);
+    const number = await lines.nth(2).evaluate((line) => {
+      const style = getComputedStyle(line, '::before');
+      return { content: style.content, width: parseFloat(style.width) };
+    });
+    expect(number.content).toBe('counter(line)');
+    expect(number.width).toBeGreaterThan(0);
+    await expect(page.locator('.file-meta time')).toHaveText(/^\d{1,2} \w{3} \d{4}, \d\d:\d\d UTC$/);
+  });
+
   test('long text scrolls inside the preview, with no dead controls', async ({ page }) => {
     await page.goto(await share(page, 'long.log', longLog(200)));
     expect(await isClipped(page)).toBe(true);
     await expect(page.locator('[data-wrap-toggle]')).toBeHidden();
     await expect(page.locator('[data-expand]')).toBeHidden();
-    await expect(page.locator('.file-meta time')).toHaveText(/^\d{1,2} \w{3} \d{4}, \d\d:\d\d UTC$/);
+  });
+
+  test('Share and verify still opens', async ({ page }) => {
+    await page.goto(await share(page, 'nojs-share.txt', NOTE));
+    await page.getByText('Share and verify').click();
+    await expect(page.locator('details.share')).toHaveAttribute('open', '');
+    await expect(page.locator('.share .link-row input').first()).toBeVisible();
+    await expect(page.locator('#curl-command')).toBeVisible();
   });
 });

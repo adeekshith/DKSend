@@ -100,21 +100,31 @@ for (const colorScheme of ['light', 'dark'] as const) {
       ).toBeGreaterThanOrEqual(4.5);
     });
 
-    test('the text preview and its line numbers are readable', async ({ page }) => {
-      const upload = await page.request.put('/?name=contrast.txt', { data: 'one\ntwo\n' });
+    test('the text preview, its toolbar and the share summary are readable', async ({ page }) => {
+      const text = Array.from({ length: 200 }, (_, i) => `line ${i + 1}\n`).join('');
+      const upload = await page.request.put('/?name=contrast.txt', { data: text });
       await page.goto((await upload.json()).download_page_url);
-      const bg = await paintedColor(page, '.content-block', 'background-color');
+      await expect(page.locator('[data-expand]')).toBeVisible();
+      const surface = await paintedColor(page, '.content-block', 'background-color');
+      const card = await paintedColor(page, '.download-card', 'background-color');
+      const wrapButton = await paintedColor(page, '[data-wrap-toggle]', 'background-color');
+      // [what, text colour, the background it sits on]
       const pairs = [
-        ['text', await paintedColor(page, '#file-contents', 'color')],
-        ['line number', await paintedColor(page, '#file-contents .ln', 'color', '::before')],
+        ['preview text', await paintedColor(page, '#file-contents', 'color'), surface],
+        ['line numbers', await paintedColor(page, '#file-contents .ln', 'color', '::before'), surface],
+        ['toolbar line count', await paintedColor(page, '.content-block > .content-head > span', 'color'), surface],
+        ['Wrap button', await paintedColor(page, '[data-wrap-toggle]', 'color'), wrapButton],
+        ['Show all', await paintedColor(page, '[data-expand]', 'color'), surface],
+        ['share summary', await paintedColor(page, '.share > summary', 'color'), card],
+        ['share summary hint', await paintedColor(page, '.share .hint', 'color'), card],
       ];
-      for (const [what, fg] of pairs) {
+      for (const [what, fg, bg] of pairs) {
         const ratio = contrast(fg, bg);
-        expect(ratio, `${colorScheme}: preview ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`)
+        expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`)
           .toBeGreaterThanOrEqual(4.5);
       }
       if (colorScheme === 'light') {
-        expect(luminance(bg), `a light page should not get a dark block: ${bg}`).toBeGreaterThan(0.8);
+        expect(luminance(surface), `a light page should not get a dark block: ${surface}`).toBeGreaterThan(0.8);
       }
     });
 
