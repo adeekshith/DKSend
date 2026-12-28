@@ -29,6 +29,7 @@ test('the curl quickstart can be copied', async ({ page, context }) => {
 test('the download page curl command can be copied', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await uploadAndOpen(page, 'curlme.txt');
+  await page.getByText('Share and verify').click();
   const copy = page.locator('[data-copy-from="#curl-command"]');
   await expect(copy).toBeVisible();
   await copy.click();

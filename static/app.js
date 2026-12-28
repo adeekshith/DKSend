@@ -73,6 +73,62 @@ for (const el of qrHosts) {
   el.innerHTML = qrSvgTag(el.getAttribute('data-qr'));
 }
 
+// Download page: the upload time arrives as UTC text; show it relative, with
+// the local time on hover.
+const relativeTime = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+const TIME_UNITS = [['day', 86400], ['hour', 3600], ['minute', 60]];
+
+const timeAgo = (date) => {
+  const seconds = (Date.now() - date.getTime()) / 1000;
+  const unit = TIME_UNITS.find(([, size]) => seconds >= size);
+  if (!unit) {
+    return 'just now';
+  }
+  const [name, size] = unit;
+  return relativeTime.format(-Math.floor(seconds / size), name);
+};
+
+for (const time of document.querySelectorAll?.('time[datetime]') || []) {
+  const date = new Date(time.dateTime);
+  if (!Number.isNaN(date.getTime())) {
+    time.title = date.toLocaleString();
+    time.textContent = timeAgo(date);
+  }
+}
+
+// Download page text preview: the Wrap toggle, and Show all for text taller
+// than the capped preview.
+const textPreview = document.getElementById('file-contents');
+if (textPreview) {
+  const wrapToggle = document.querySelector('[data-wrap-toggle]');
+  const expandToggle = document.querySelector('[data-expand]');
+  const showAllLabel = expandToggle.textContent;
+
+  const syncExpandToggle = () => {
+    const expanded = textPreview.classList.contains('expanded');
+    expandToggle.hidden = !expanded && textPreview.scrollHeight <= textPreview.clientHeight;
+  };
+
+  wrapToggle.addEventListener('click', () => {
+    const wrapped = !textPreview.classList.toggle('nowrap');
+    wrapToggle.setAttribute('aria-pressed', String(wrapped));
+    syncExpandToggle();
+  });
+
+  expandToggle.addEventListener('click', () => {
+    const expanded = textPreview.classList.toggle('expanded');
+    expandToggle.setAttribute('aria-expanded', String(expanded));
+    expandToggle.textContent = expanded ? 'Show less' : showAllLabel;
+    if (!expanded) {
+      textPreview.closest('.content-block').scrollIntoView({ block: 'nearest' });
+    }
+  });
+
+  wrapToggle.hidden = false;
+  syncExpandToggle();
+  window.addEventListener('resize', syncExpandToggle);
+}
+
 // Clicking a readonly share link selects the whole value, so keyboard copy
 // works without dragging across a long URL.
 document.addEventListener('focusin', (event) => {
