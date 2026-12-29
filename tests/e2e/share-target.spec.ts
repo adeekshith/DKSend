@@ -170,6 +170,23 @@ test.describe('a share from the Share menu', () => {
     await expect(page.locator('[data-result] [role="alert"]')).toContainText('the text shared with them is left out');
   });
 
+  test('several files shared with text go up under one link, without the text', async ({ page }) => {
+    await openWithWorker(page);
+    await shareFromMenu(page, {
+      files: [tempFile('IMG_0003.jpg', 'third shared photo'), tempFile('IMG_0004.jpg', 'fourth shared photo')],
+      title: 'Holiday',
+      text: 'https://example.com/album',
+    });
+    await expect(page.locator('#drop-zone span')).toHaveText('2 files selected');
+    await expect(page.locator('[data-result] [role="alert"]')).toContainText('the text shared with them is left out');
+    await expect(page.locator('#one-link')).toBeChecked();
+
+    await page.click('button[type="submit"]');
+    await expect(page.locator('[data-result] h3')).toHaveText('Uploaded');
+    await expect(page.locator('[data-result] .file-card')).toHaveCount(1);
+    expect(await collectionBodies(page)).toEqual(['fourth shared photo', 'third shared photo']);
+  });
+
   test('a quote in a shared file name survives Chromium escaping it', async ({ page }) => {
     await openWithWorker(page);
     await shareFromMenu(page, { files: [{ name: 'say "hi".txt', mimeType: 'text/plain', buffer: Buffer.from('hi') }] });
@@ -195,13 +212,21 @@ test.describe('a share from the Share menu', () => {
       await route.continue();
     });
 
-    await shareFromMenu(first, { files: [tempFile('first.txt', 'from the first tab')] });
+    await shareFromMenu(first, { files: [tempFile('first-a.txt', 'first tab, a'), tempFile('first-b.txt', 'first tab, b')] });
     await held;
     await shareFromMenu(second, { files: [tempFile('second.txt', 'from the second tab')] });
     await expect(second.locator('#drop-zone span')).toHaveText('second.txt');
     release();
-    await expect(first.locator('#drop-zone span')).toHaveText('first.txt');
+    await expect(first.locator('#drop-zone span')).toHaveText('2 files selected');
     expect(await storedShares(first)).toEqual([]);
+
+    // Each tab uploads exactly what was shared to it
+    await first.click('button[type="submit"]');
+    await expect(first.locator('[data-result] h3')).toHaveText('Uploaded');
+    expect(await collectionBodies(first)).toEqual(['first tab, a', 'first tab, b']);
+    await second.click('button[type="submit"]');
+    await expect(second.locator('[data-result] h3')).toHaveText('Uploaded');
+    expect(await rawBodies(second)).toEqual(['from the second tab']);
   });
 
   test('the stored share is cleared once loaded, so a reload starts empty', async ({ page }) => {
