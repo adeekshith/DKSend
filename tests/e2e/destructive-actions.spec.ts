@@ -29,7 +29,8 @@ async function deleteUrlFor(page: Page, name: string): Promise<string> {
 
 for (const colorScheme of ['light', 'dark'] as const) {
   test.describe(`${colorScheme} mode`, () => {
-    test.use({ colorScheme });
+    // page.route cannot see requests that pass through the service worker
+    test.use({ colorScheme, serviceWorkers: 'block' });
 
     test('the delete button is visually distinct from cancel and from upload', async ({ page }) => {
       const uploadBg = await (async () => {
