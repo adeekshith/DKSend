@@ -3,6 +3,7 @@
 DKSend is a small, self-hostable temporary file sharing server with a clean CLI + web UX. Upload a file, get a short link, and it expires on its own.
 
 - Upload via `curl` or the web UI (drag & drop, paste a screenshot, multiple files, live progress bar)
+- Installs as an app that appears in the phone's Share menu
 - Short share codes, QR codes, SHA-256 integrity hashes, per-upload delete links
 - Optional upload token, total storage cap, per-IP rate limits, access log, admin page
 - Single static binary, SQLite storage, ~4 MB non-root Docker image, no external services
@@ -106,6 +107,8 @@ The web UI has a **File / Text** toggle. Switch to **Text**, paste or type into 
 
 Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, configs, `.log`/`.csv` files) render inline on the download page with a copy button, so recipients can read them without downloading.
 
+Code and config files up to 100 KB and 5,000 lines are syntax-coloured in the browser, picked by name: JavaScript, TypeScript, JSON, Python, Rust, Go, Java, C, C++, C#, shell, YAML, TOML, INI, SQL, HTML/XML, CSS, Markdown, diffs, Dockerfiles, Makefiles and `.log` files. The server still sends plain text; the page loads the highlighter only when a grammar applies, and colours the text through the CSS Custom Highlight API without changing it, so Copy and selection are unaffected. Browsers without the API, or without JavaScript, show plain text.
+
 Images (PNG, JPEG, GIF, WebP, AVIF), video (MP4, WebM), audio (MP3, M4A, AAC, Ogg, WAV, FLAC) and PDFs show on the page too; a PDF, or an image over 25 MB, through an Open in browser link. Their type is read from the file's first bytes, never from its name: the page names it beside the size and says so when the name's extension claims something else. The page shows them from `GET /raw/{code}/{filename}?inline=1`, which serves only those types as themselves, with `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy`; anything else, HTML and SVG included, still downloads. Other files keep the download-only view.
 
 ## Delete
@@ -170,6 +173,17 @@ The web UI follows this configuration: the client-side size check uses `MAX_FILE
 - Select or drop multiple files: they upload one after another into one collection with one link (see [Collections](#collections)), or, with **One link for all files** unticked, each with its own result card, links and QR code. The filename override applies only when a single file is selected.
 - When the server's rate limit refuses an upload, the page waits as long as its `Retry-After` says, shows "Waiting for the server…", and sends the file again.
 - Paste a file or screenshot (Ctrl/Cmd+V) anywhere on the upload page to select it; pasted files get a generated name like `pasted-2026-06-10-181203.png`. Pasting text into the token or filename fields works as usual.
+
+## Install and Share-to
+
+The web UI installs as an app: Chrome and Edge offer Install in the address bar or menu, and Android's Chrome offers Add to Home screen. The installed app appears in the system Share menu, so a photo goes from the gallery in two taps: Share, then the app. It opens with the shared files selected (several go up under one link, as a [collection](#collections)), or with shared text and links in Text mode; pick the expiry, enter the token if the server needs one, and press Upload. Nothing uploads on its own.
+
+- The share is held in the browser's own storage (by a service worker at `/sw.js`) until the page picks it up, then deleted. A share bigger than the storage the browser grants the site, which can happen with a long video on a nearly full phone, opens the app with a message instead; choose the file in the page.
+- The manifest is `/manifest.webmanifest`, named after `BRAND_TITLE`. The service worker handles only the share: every other request goes to the server as before, so nothing works offline.
+- Service workers need HTTPS (or `localhost`): over plain HTTP on a LAN address the app can still be bookmarked to the home screen but doesn't appear in the Share menu.
+- iOS and iPadOS don't support share targets for web apps: Add to Home Screen in Safari works, with its own icon, but the app won't appear in the iOS Share sheet. Firefox doesn't support them either.
+- If a share reaches the server with no service worker to take it (the app's site data was cleared, say), `POST /share` redirects to the upload page, which says to share again. Nothing is stored.
+- Behind a reverse proxy's basic auth on `/` (Caddy's `basic_auth`, for one), the installed app asks for the password when it opens, and again after a share if the browser has forgotten it, since both land on `/`. The page fetches the manifest with credentials, so gating it too is fine.
 
 ## Access log
 
@@ -334,3 +348,4 @@ SQLite with migrations in `migrations/`. Metadata is stored in `uploads.db` unde
 ## Vendored assets
 
 - `static/qr.js` — [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) v2.0.4 by Kazuhiko Arase, MIT license (header retained in the file).
+- `static/prism.js` — [Prism](https://github.com/PrismJS/prism) v1.30.0 by Lea Verou and contributors, MIT license (license in the file's header): the core and 25 grammars, used only to tokenize. 65 KB, 23 KB gzipped.

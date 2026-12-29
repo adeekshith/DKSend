@@ -144,6 +144,52 @@ for (const colorScheme of ['light', 'dark'] as const) {
       }
     });
 
+    // Every --tok-* token and ::highlight() rule in the stylesheet, so a colour
+    // this sample does not produce is checked too. The colour read back from
+    // each ::highlight() must be its token's: that is what gets painted.
+    test('every syntax colour is readable on the text preview', async ({ page }) => {
+      const upload = await page.request.put('/?name=contrast.rs', { data: 'fn main() { let s = "x"; } // c\n' });
+      await page.goto((await upload.json()).download_page_url);
+      await expect.poll(() => page.evaluate(() => CSS.highlights.size)).toBeGreaterThan(0);
+      const { tokens, rules } = await page.evaluate(() => {
+        const tokens: string[] = [];
+        const rules: string[] = [];
+        const walk = (list: CSSRuleList) => {
+          for (const rule of Array.from(list)) {
+            if (rule instanceof CSSGroupingRule) walk(rule.cssRules);
+            if (!(rule instanceof CSSStyleRule)) continue;
+            const highlight = rule.selectorText.match(/^::highlight\((.+)\)$/);
+            if (highlight) rules.push(highlight[1]);
+            tokens.push(...Array.from(rule.style).filter((name) => name.startsWith('--tok-')));
+          }
+        };
+        for (const sheet of Array.from(document.styleSheets)) walk(sheet.cssRules);
+        return { tokens, rules };
+      });
+      expect(tokens.length).toBeGreaterThanOrEqual(8);
+      expect(rules.map((name) => `--${name}`).sort()).toEqual([...tokens].sort());
+
+      const surface = await paintedColor(page, '.content-block', 'background-color');
+      const ink = await paintedColor(page, '#file-contents', 'color');
+      await page.evaluate(() => {
+        const probe = document.createElement('span');
+        probe.id = 'token-probe';
+        document.querySelector('.content-block')!.append(probe);
+      });
+      for (const name of rules) {
+        await page.evaluate((token) => {
+          document.getElementById('token-probe')!.style.color = `var(${token})`;
+        }, `--${name}`);
+        const token = await paintedColor(page, '#token-probe', 'color');
+        const painted = await paintedColor(page, '#file-contents .ln', 'color', `::highlight(${name})`);
+        expect(painted, `${colorScheme}: ::highlight(${name}) paints var(--${name})`).toBe(token);
+        expect(painted, `${name} differs from the plain text`).not.toBe(ink);
+        const ratio = contrast(painted, surface);
+        expect(ratio, `${colorScheme}: ${name} ${painted} on ${surface} is ${ratio.toFixed(2)}:1`)
+          .toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
     // An image over the 25 MB preview cap, named .pdf, has all four on one page
     test('the kind label, the name warning, the preview note and Open in browser are readable', async ({ page }) => {
       const png = readFileSync(join(__dirname, 'fixtures', 'media', 'clip.png'));

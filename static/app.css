@@ -47,6 +47,17 @@
     --shadow: 0 10px 30px light-dark(rgba(28, 28, 26, 0.08), rgba(0, 0, 0, 0.4));
     --code-bg: light-dark(#1a1a19, #0b0b0a);
     --code-ink: light-dark(#f2f2ef, #f1f1ed);
+    /* Syntax colours for the text preview, each readable on its surface */
+    --tok-comment: light-dark(#5e6670, #9da3a8);
+    --tok-keyword: light-dark(#a3249b, #dc9bea);
+    --tok-string: light-dark(#2c7533, #93d08a);
+    --tok-number: light-dark(#9a5300, #e6a862);
+    --tok-function: light-dark(#2459c4, #82b2ff);
+    --tok-type: light-dark(#00707f, #5dc6d4);
+    --tok-property: light-dark(#b2302b, #f28d83);
+    --tok-punctuation: light-dark(#55554f, #b3b3a9);
+    --tok-inserted: light-dark(#1c7a2c, #7fd88b);
+    --tok-deleted: light-dark(#c0262d, #ff8f88);
   }
 }
 
@@ -699,6 +710,18 @@
     color: var(--muted);
     user-select: none;
   }
+
+  /* Registered by static/highlight.js over the preview's own text nodes */
+  ::highlight(tok-comment) { color: var(--tok-comment); }
+  ::highlight(tok-keyword) { color: var(--tok-keyword); }
+  ::highlight(tok-string) { color: var(--tok-string); }
+  ::highlight(tok-number) { color: var(--tok-number); }
+  ::highlight(tok-function) { color: var(--tok-function); }
+  ::highlight(tok-type) { color: var(--tok-type); }
+  ::highlight(tok-property) { color: var(--tok-property); }
+  ::highlight(tok-punctuation) { color: var(--tok-punctuation); }
+  ::highlight(tok-inserted) { color: var(--tok-inserted); }
+  ::highlight(tok-deleted) { color: var(--tok-deleted); }
 
   .text-expand {
     width: 100%;
