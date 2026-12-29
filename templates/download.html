@@ -61,7 +61,7 @@
           {#- No whitespace between the spans: inside a <pre> it would become part
               of the text that Copy text reads. -#}
           {%- if let Some(lines) = preview.lines %}
-          <pre id="file-contents" class="text-body" data-digits="{{ preview.gutter_digits }}" tabindex="0">{% for line in lines %}<span class="ln">{{ line|keep_cr }}</span>{% endfor %}</pre>
+          <pre id="file-contents" class="text-body" data-digits="{{ preview.gutter_digits }}"{% if let Some(language) = preview.language %} data-lang="{{ language }}"{% endif %} tabindex="0">{% for line in lines %}<span class="ln">{{ line|keep_cr }}</span>{% endfor %}</pre>
           {%- else %}
           {#- The parser drops a newline straight after <pre>, so this one goes
               in place of a blank first line in the text. -#}
@@ -112,4 +112,10 @@
 {% block scripts %}
     <script src="/static/qr.js?v={{ chrome.asset_v }}" defer></script>
     <script src="/static/app.js?v={{ chrome.asset_v }}" defer></script>
+    {#- Only for a preview with a grammar, so other pages never fetch them.
+        highlight.js is a module to keep its names out of app.js's scope. -#}
+    {%- if let Some(preview) = preview %}{% if preview.language.is_some() %}
+    <script src="/static/prism.js?v={{ chrome.asset_v }}" data-manual defer></script>
+    <script type="module" src="/static/highlight.js?v={{ chrome.asset_v }}"></script>
+    {%- endif %}{% endif %}
 {% endblock %}
