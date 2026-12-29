@@ -1,3 +1,6 @@
 # sqlx records a checksum of each migration; CRLF checkouts would change it
 # and break startup with "previously applied but has been modified".
 *.sql text eol=lf
+
+# Hand-written: its xref table counts bytes, so line endings must not change.
+tests/e2e/fixtures/media/*.pdf binary

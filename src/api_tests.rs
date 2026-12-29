@@ -1,7 +1,8 @@
 // Tests of the HTTP API as a client sees it: the OpenAPI contract, error
-// negotiation, the delete-token header, JSON file info, download validators
-// and the upload's Location header.
+// negotiation, the delete-token header, JSON file info, download validators,
+// inline previews and the upload's Location header.
 
+use super::media::tests::{inline_samples, windows_exe, HTML_PAGE, PNG_1X1};
 use super::tests::{raw_request, test_app, test_state, upload_for_delete};
 use super::*;
 use axum::body::Bytes;
@@ -439,6 +440,316 @@ async fn conditional_downloads_compare_against_the_hash_etag() {
     }
 }
 
+// ── Inline previews ─────────────────────────────────────────────────────────
+
+const ELF: &[u8] = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x3e\x00";
+const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>";
+const XML: &[u8] = b"<?xml version=\"1.0\"?><x:script xmlns:x=\"http://www.w3.org/1999/xhtml\">alert(1)</x:script>";
+const OCTET: &str = "application/octet-stream";
+
+// Uploads `body` under `name` and returns its code
+async fn share(app: &Router, name: &str, body: &[u8]) -> String {
+    let request = Request::put(format!("/?name={}", urlencoding::encode(name)))
+        .header("content-length", body.len().to_string())
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let reply = send(app, request).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{name}: {}", reply.text());
+    reply.json()["code"].as_str().unwrap().to_string()
+}
+
+async fn page(app: &Router, code: &str, name: &str) -> String {
+    let reply = send(app, get(&format!("/{code}/{}", urlencoding::encode(name)), BROWSER)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{name}");
+    reply.text()
+}
+
+fn assert_downloads_as_attachment(reply: &Reply, name: &str, context: &str) {
+    assert_eq!(reply.status, StatusCode::OK, "{context}");
+    assert_eq!(reply.header(header::CONTENT_TYPE), Some(OCTET), "{context}");
+    let disposition = reply.header(header::CONTENT_DISPOSITION).unwrap_or_default();
+    assert!(disposition.starts_with(&format!("attachment; filename=\"{name}\"")), "{context}: {disposition}");
+    assert_eq!(reply.header(header::X_CONTENT_TYPE_OPTIONS), None, "{context}");
+    assert_eq!(reply.header(header::CONTENT_SECURITY_POLICY), None, "{context}");
+}
+
+#[tokio::test]
+async fn inline_serves_each_allowlisted_type_as_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    for (name, bytes, mime) in inline_samples() {
+        let code = share(&app, name, bytes).await;
+        for uri in [format!("/raw/{code}/{name}?inline=1"), format!("/raw/{code}?inline=1")] {
+            let reply = send(&app, get(&uri, BROWSER)).await;
+            assert_eq!(reply.status, StatusCode::OK, "{uri}");
+            assert_eq!(reply.header(header::CONTENT_TYPE), Some(mime), "{uri}");
+            let disposition = format!("inline; filename=\"{name}\"; filename*=UTF-8''{name}");
+            assert_eq!(reply.header(header::CONTENT_DISPOSITION), Some(disposition.as_str()), "{uri}");
+            assert_eq!(reply.header(header::X_CONTENT_TYPE_OPTIONS), Some("nosniff"), "{uri}");
+            assert_eq!(
+                reply.header(header::CONTENT_SECURITY_POLICY),
+                Some("sandbox; default-src 'none'; frame-ancestors 'none'"),
+                "{uri}"
+            );
+            assert_eq!(reply.header(header::CACHE_CONTROL), Some("private, max-age=0"), "{uri}");
+            assert_eq!(reply.body.as_ref(), bytes, "{uri}");
+        }
+    }
+}
+
+// Every header the default download sends, so a new one shows up here
+#[tokio::test]
+async fn without_inline_a_previewable_file_downloads_exactly_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let expected: BTreeSet<&str> = [
+        "accept-ranges",
+        "cache-control",
+        "content-disposition",
+        "content-length",
+        "content-type",
+        "etag",
+        "last-modified",
+        "repr-digest",
+    ]
+    .into();
+    for (name, bytes, _) in inline_samples() {
+        let code = share(&app, name, bytes).await;
+        for query in ["", "?inline=0", "?inline=false", "?inline=", "?download=1"] {
+            for uri in [format!("/raw/{code}/{name}{query}"), format!("/raw/{code}{query}")] {
+                let reply = send(&app, get(&uri, BROWSER)).await;
+                assert_downloads_as_attachment(&reply, name, &uri);
+                let sent: BTreeSet<&str> = reply.headers.keys().map(|name| name.as_str()).collect();
+                assert_eq!(sent, expected, "{uri}");
+                assert_eq!(reply.header(header::CACHE_CONTROL), Some("private, max-age=0"), "{uri}");
+                assert_eq!(reply.body.as_ref(), bytes, "{uri}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_never_applies_off_the_allowlist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let exe = windows_exe();
+    for (name, bytes) in [
+        ("page.png", HTML_PAGE),
+        ("page.html", HTML_PAGE),
+        ("drawing.svg", SVG),
+        ("feed.xml", XML),
+        ("notes.txt", b"just text".as_slice()),
+        ("setup.exe", exe.as_slice()),
+        ("blob.bin", b"\x00\x01\x02\xff"),
+    ] {
+        let code = share(&app, name, bytes).await;
+        let uri = format!("/raw/{code}/{name}?inline=1");
+        let reply = send(&app, get(&uri, BROWSER)).await;
+        assert_downloads_as_attachment(&reply, name, &uri);
+        assert_eq!(reply.body.as_ref(), bytes, "{uri}");
+    }
+}
+
+// The inline variant answers every request as the download does; only the
+// type and disposition differ, and only where the response carries the file.
+#[tokio::test]
+async fn inline_keeps_ranges_head_and_validators() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let (name, bytes, mime) = inline_samples().into_iter().find(|(name, ..)| *name == "clip.mp4").unwrap();
+    let code = share(&app, name, bytes).await;
+    let plain_uri = format!("/raw/{code}/{name}");
+    let inline_uri = format!("{plain_uri}?inline=1");
+
+    let full = send(&app, get(&plain_uri, BROWSER)).await;
+    let etag = full.header(header::ETAG).unwrap().to_string();
+    let last_modified = full.header(header::LAST_MODIFIED).unwrap().to_string();
+    let stale = format!("\"{}\"", "0".repeat(64));
+    let cases: Vec<(Method, Vec<(&str, &str)>, StatusCode)> = vec![
+        (Method::GET, vec![], StatusCode::OK),
+        (Method::HEAD, vec![], StatusCode::OK),
+        (Method::GET, vec![("range", "bytes=4-")], StatusCode::PARTIAL_CONTENT),
+        (Method::GET, vec![("range", "bytes=0-7")], StatusCode::PARTIAL_CONTENT),
+        (Method::HEAD, vec![("range", "bytes=4-")], StatusCode::PARTIAL_CONTENT),
+        (Method::GET, vec![("range", "bytes=4-"), ("if-range", &etag)], StatusCode::PARTIAL_CONTENT),
+        (Method::GET, vec![("range", "bytes=4-"), ("if-range", &last_modified)], StatusCode::PARTIAL_CONTENT),
+        (Method::GET, vec![("range", "bytes=4-"), ("if-range", &stale)], StatusCode::OK),
+        (Method::GET, vec![("if-none-match", &etag)], StatusCode::NOT_MODIFIED),
+        (Method::GET, vec![("if-match", &etag)], StatusCode::OK),
+        (Method::GET, vec![("if-match", "\"other\"")], StatusCode::PRECONDITION_FAILED),
+        (Method::GET, vec![("range", "bytes=999-")], StatusCode::RANGE_NOT_SATISFIABLE),
+    ];
+    for (method, headers, status) in cases {
+        let context = format!("{method} {headers:?}");
+        let plain = send(&app, request(method.clone(), &plain_uri, &headers, "")).await;
+        let inline = send(&app, request(method.clone(), &inline_uri, &headers, "")).await;
+        assert_eq!(plain.status, status, "{context}");
+        assert_eq!(inline.status, status, "{context}");
+        assert_eq!(inline.body, plain.body, "{context}");
+        for name in [
+            "content-length",
+            "content-range",
+            "accept-ranges",
+            "etag",
+            "repr-digest",
+            "last-modified",
+            "cache-control",
+        ] {
+            assert_eq!(inline.header(name), plain.header(name), "{context}: {name}");
+        }
+        assert_eq!(plain.header(header::CONTENT_TYPE), Some(OCTET), "{context}");
+        let carries_the_file = status != StatusCode::PRECONDITION_FAILED
+            && status != StatusCode::RANGE_NOT_SATISFIABLE;
+        let (content_type, disposition) =
+            if carries_the_file { (mime, "inline;") } else { (OCTET, "attachment;") };
+        assert_eq!(inline.header(header::CONTENT_TYPE), Some(content_type), "{context}");
+        assert!(
+            inline.header(header::CONTENT_DISPOSITION).unwrap().starts_with(disposition),
+            "{context}"
+        );
+    }
+
+    let tail = send(&app, request(Method::GET, &inline_uri, &[("range", "bytes=4-")], "")).await;
+    assert_eq!(tail.body.as_ref(), &bytes[4..]);
+    let range = format!("bytes 4-{}/{}", bytes.len() - 1, bytes.len());
+    assert_eq!(tail.header(header::CONTENT_RANGE), Some(range.as_str()));
+}
+
+#[tokio::test]
+async fn download_page_shows_each_type_with_its_own_element() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    for (name, bytes, mime) in inline_samples() {
+        let code = share(&app, name, bytes).await;
+        let html = page(&app, &code, name).await;
+        let url = format!("/raw/{code}/{name}?inline=1");
+        let element = match mime.split('/').next().unwrap() {
+            "image" => format!(
+                r#"<a href="{url}" target="_blank" rel="noopener" title="Open full size in a new tab"><img src="{url}" alt="{name}"></a>"#
+            ),
+            "video" => format!(r#"<video src="{url}" controls preload="metadata"></video>"#),
+            "audio" => format!(r#"<audio src="{url}" controls preload="metadata"></audio>"#),
+            _ => format!(
+                r#"<a class="btn btn-secondary" href="{url}" target="_blank" rel="noopener">Open in browser</a>"#
+            ),
+        };
+        assert!(html.contains(&element), "{name} should show {element}");
+        let shown = ["<img", "<video", "<audio", "Open in browser"];
+        assert_eq!(shown.iter().filter(|tag| html.contains(*tag)).count(), 1, "{name}: one way to show it");
+        for frame in ["<iframe", "<embed", "<object"] {
+            assert!(!html.contains(frame), "{name}: no {frame}");
+        }
+        assert!(html.contains(r#"<details class="share">"#), "{name}: the share section folds away");
+    }
+}
+
+#[tokio::test]
+async fn download_page_previews_nothing_off_the_allowlist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let exe = windows_exe();
+    for (name, bytes, shown_as_text) in [
+        ("blob.bin", b"\x00\x01\x02\xff".as_slice(), false),
+        ("setup.exe", exe.as_slice(), false),
+        ("tool", ELF, false),
+        ("page.png", HTML_PAGE, true),
+        ("drawing.svg", SVG, true),
+        ("feed.xml", XML, true),
+    ] {
+        let code = share(&app, name, bytes).await;
+        let html = page(&app, &code, name).await;
+        for shown in ["?inline=1", "<img", "<video", "<audio", "Open in browser", "<iframe", "<embed", "<object"] {
+            assert!(!html.contains(shown), "{name}: {shown}");
+        }
+        assert_eq!(html.contains(r#"id="file-contents""#), shown_as_text, "{name}");
+        let open = html.contains(r#"<details class="share" open>"#);
+        assert_eq!(open, !shown_as_text, "{name}: share section open only with nothing shown");
+    }
+}
+
+#[tokio::test]
+async fn the_meta_line_names_the_kind_and_flags_a_name_that_hides_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let exe = windows_exe();
+    for (name, bytes, kind, warning) in [
+        ("pixel.png", PNG_1X1, Some("PNG image"), None),
+        ("invoice.pdf", PNG_1X1, Some("PNG image"), Some("name says .pdf, but it is a PNG image.")),
+        ("report.pdf", ELF, Some("Linux program"), Some("name says .pdf, but it is a Linux program.")),
+        ("setup.exe", exe.as_slice(), Some("Windows program"), None),
+        ("notes.txt", exe.as_slice(), Some("Windows program"), Some("name says .txt, but it is a Windows program.")),
+        ("blob.bin", b"\x00\x01".as_slice(), None, None),
+        ("notes.md", b"# hello".as_slice(), None, None),
+    ] {
+        let code = share(&app, name, bytes).await;
+        let html = page(&app, &code, name).await;
+        let size = format!(r#"<span class="meta-fact">{}</span>"#, human_size(bytes.len() as u64));
+        let meta = match kind {
+            Some(kind) => format!(r#"<p><span class="meta-fact">{kind}</span>&nbsp;· {size}"#),
+            None => format!("<p>{size}"),
+        };
+        assert!(html.contains(&meta), "{name}: {meta}");
+        match warning {
+            Some(warning) => {
+                let notice = format!(r#"<p class="notice-warn">This file&#39;s {warning}</p>"#);
+                assert!(html.contains(&notice), "{name}: {notice}\n{html}");
+            }
+            None => assert!(!html.contains("notice-warn"), "{name}: no warning"),
+        }
+    }
+}
+
+// The right-to-left override shows "invoice\u{202E}fdp.exe" as "invoiceexe.pdf"
+#[tokio::test]
+async fn names_lose_their_spoofing_characters_at_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    for (name, stored) in [
+        ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+        ("\u{2067}photo\u{2069}.png\u{200F}", "photo.png"),
+        ("\u{202E}\u{1}\u{85}", "file"),
+    ] {
+        let reply = send(&app, put(&format!("/?name={}", urlencoding::encode(name)), "x")).await;
+        assert_eq!(reply.status, StatusCode::CREATED);
+        let info = reply.json();
+        assert_eq!(info["filename"], stored, "{name:?}");
+        let code = info["code"].as_str().unwrap();
+        let html = page(&app, code, stored).await;
+        assert!(html.contains(&format!("<h2>{stored}</h2>")), "{name:?}");
+        let download = send(&app, get(&format!("/raw/{code}"), CURL)).await;
+        let disposition = format!("attachment; filename=\"{stored}\"; filename*=UTF-8''{stored}");
+        assert_eq!(download.header(header::CONTENT_DISPOSITION), Some(disposition.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn names_stored_before_cleaning_display_cleaned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = test_state(tmp.path()).await;
+    let app = test_app(state.clone());
+    let now = Utc::now();
+    tokio::fs::write(upload_file_path(&state.config, "rlo123"), b"MZ").await.unwrap();
+    sqlx::query(
+        "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, created_at, expires_at, delete_token) VALUES ('rlo123', ?, '', 2, '', ?, ?, '')",
+    )
+    .bind("invoice\u{202E}fdp.exe")
+    .bind(now.to_rfc3339())
+    .bind((now + ChronoDuration::hours(1)).to_rfc3339())
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(send(&app, get("/rlo123", JSON)).await.json()["filename"], "invoicefdp.exe");
+    let redirect = send(&app, get("/rlo123", BROWSER)).await;
+    assert_eq!(redirect.header(header::LOCATION).map(|url| url.ends_with("/rlo123/invoicefdp.exe")), Some(true));
+    let html = page(&app, "rlo123", "invoicefdp.exe").await;
+    assert!(html.contains("<h2>invoicefdp.exe</h2>"));
+    assert!(!html.contains('\u{202E}'), "the override must not reach the page");
+    let download = send(&app, get("/raw/rlo123", CURL)).await;
+    let disposition = "attachment; filename=\"invoicefdp.exe\"; filename*=UTF-8''invoicefdp.exe";
+    assert_eq!(download.header(header::CONTENT_DISPOSITION), Some(disposition));
+}
+
 // ── Location ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -815,6 +1126,15 @@ async fn responses_match_the_openapi_spec() {
             let past_the_end = [("accept", accept), ("range", "bytes=100-")];
             contract.check(&app, path, request(Method::GET, &uri, &past_the_end, "")).await;
             contract.check(&limited, path, get(&uri, accept)).await;
+        }
+    }
+
+    for (name, bytes, _) in inline_samples() {
+        let code = share(&app, name, bytes).await;
+        for path in ["/raw/{code}", "/raw/{code}/{filename}"] {
+            let uri = format!("{}?inline=1", path.replace("{code}", &code).replace("{filename}", name));
+            contract.check(&app, path, get(&uri, BROWSER)).await;
+            contract.check(&app, path, request(Method::GET, &uri, &[("range", "bytes=0-1")], "")).await;
         }
     }
 

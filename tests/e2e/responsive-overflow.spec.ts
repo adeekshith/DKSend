@@ -87,6 +87,23 @@ test.describe('narrow viewport', () => {
     await expectNoSidewaysScroll(page, 'text page, share section open');
   });
 
+  test('pages that show an image, video, audio or a PDF do not scroll sideways', async ({ page }) => {
+    const longName = 'a-very-long-filename-with-no-spaces-to-break-on-anywhere-at-all';
+    for (const [name, file] of [
+      [`${longName}.png`, 'wide.png'],
+      [`${longName}.png`, 'tall.png'],
+      ['clip.mp4', 'clip.mp4'],
+      ['clip.mp3', 'clip.mp3'],
+      // A PDF named .png: the warning and Open in browser, under a long name
+      [`${longName}.png`, 'doc.pdf'],
+    ]) {
+      const body = readFileSync(join(__dirname, 'fixtures', 'media', file));
+      const upload = await page.request.put(`/?name=${name}`, { data: body });
+      await page.goto((await upload.json()).download_page_url);
+      await expectNoSidewaysScroll(page, `${file} as ${name}`);
+    }
+  });
+
   test('the 404 page does not scroll sideways', async ({ page }) => {
     await page.goto('/definitely-not-a-code');
     await expectNoSidewaysScroll(page, '404 page');

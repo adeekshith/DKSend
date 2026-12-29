@@ -22,9 +22,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::fs::{self, File};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
+
+mod media;
+use media::{FileKind, Preview};
 
 #[derive(Clone)]
 struct AppState {
@@ -320,6 +323,11 @@ struct UploadQuery {
     name: Option<String>,
     format: Option<String>,
     output: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawQuery {
+    inline: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -783,16 +791,7 @@ async fn handle_upload(
         None
     };
 
-    let filename = params
-        .name
-        .unwrap_or_else(|| "file".to_string())
-        .trim()
-        .to_string();
-    let filename = if filename.is_empty() {
-        "file".to_string()
-    } else {
-        filename
-    };
+    let filename = clean_filename(params.name.as_deref().unwrap_or_default());
 
     let (expiry, warning) = match params.expires.as_deref() {
         Some(value) => match parse_duration(value) {
@@ -1150,18 +1149,23 @@ async fn download_page(
         "page",
         &[("ip", &client), ("status", "200"), ("code", &code)],
     );
-    // Read small files so text can be shown inline; skip the I/O for anything
-    // larger to avoid pulling a big upload into memory on a page view.
-    let contents = if record.size_bytes <= INLINE_TEXT_LIMIT {
-        tokio::fs::read(upload_file_path(&state.config, &record.code)).await.ok()
-    } else {
-        None
+    // Read small files whole so text can be shown inline; of anything larger
+    // only the head that tells its kind, to keep a big upload out of memory.
+    let text_fits = record.size_bytes <= INLINE_TEXT_LIMIT;
+    let read_limit = if text_fits { INLINE_TEXT_LIMIT } else { media::SNIFF_LEN };
+    let contents = read_prefix(&upload_file_path(&state.config, &record.code), read_limit)
+        .await
+        .ok();
+    let kind = contents.as_deref().and_then(media::sniff);
+    let text = match (kind, text_fits) {
+        (None, true) => contents.as_deref().and_then(inline_text),
+        _ => None,
     };
-    let inline = contents.as_deref().and_then(inline_text);
     Html(render_download_page(
         &record,
         &base_url,
-        inline,
+        text,
+        kind,
         &state.config,
     ))
     .into_response()
@@ -1173,8 +1177,9 @@ async fn raw_download_code(
     method: Method,
     headers: HeaderMap,
     Path(code): Path<String>,
+    Query(params): Query<RawQuery>,
 ) -> Response {
-    raw_download(state, client_addr, method, headers, code).await
+    raw_download(state, client_addr, method, headers, code, params).await
 }
 
 async fn raw_download_named(
@@ -1183,8 +1188,9 @@ async fn raw_download_named(
     method: Method,
     headers: HeaderMap,
     Path((code, _filename)): Path<(String, String)>,
+    Query(params): Query<RawQuery>,
 ) -> Response {
-    raw_download(state, client_addr, method, headers, code).await
+    raw_download(state, client_addr, method, headers, code, params).await
 }
 
 async fn raw_download(
@@ -1193,6 +1199,7 @@ async fn raw_download(
     method: Method,
     mut headers: HeaderMap,
     code: String,
+    params: RawQuery,
 ) -> Response {
     let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
     let json = prefers_json(&headers);
@@ -1319,14 +1326,35 @@ async fn raw_download(
         }
         _ => {}
     }
+    // A 304 carries the type too: caches update the stored response from it.
+    // 412 and 416 carry no file, so they stay as they are for every request.
+    let inline = match status {
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+            if parse_bool(params.inline.as_deref(), false) =>
+        {
+            inline_type(&file_path).await
+        }
+        _ => None,
+    };
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/octet-stream"),
-    );
+    let (content_type, disposition) = match inline {
+        Some(inline) => {
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                header::HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                header::HeaderValue::from_static(INLINE_CSP),
+            );
+            (inline.mime, "inline")
+        }
+        None => ("application/octet-stream", "attachment"),
+    };
+    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type));
     headers.insert(
         header::CONTENT_DISPOSITION,
-        content_disposition(&record.original_filename),
+        content_disposition(disposition, &record.original_filename),
     );
     headers.insert(
         header::CACHE_CONTROL,
@@ -1334,6 +1362,25 @@ async fn raw_download(
     );
 
     response
+}
+
+// One policy for every inline type; Chrome's PDF viewer works under it as a
+// top-level page. Chrome's own player for a video opened on its own does not,
+// as it re-fetches the file with CORS from the sandbox's opaque origin. The
+// page's <video> and <audio> are unaffected: a media response's policy is
+// never applied.
+const INLINE_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
+// The upload's allowlisted type, if it has one, read from its first bytes
+async fn inline_type(path: &std::path::Path) -> Option<&'static media::Inline> {
+    let head = read_prefix(path, media::SNIFF_LEN).await.ok()?;
+    media::sniff(&head)?.inline.as_ref()
+}
+
+async fn read_prefix(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path).await?.take(limit).read_to_end(&mut bytes).await?;
+    Ok(bytes)
 }
 
 const REPR_DIGEST: header::HeaderName = header::HeaderName::from_static("repr-digest");
@@ -1403,7 +1450,7 @@ impl HashValidators {
 // (curl -J among them), then the exact UTF-8 name in filename*, which browsers
 // prefer. The fallback replaces anything that could end the quoted string or
 // the header line, path separators, and %, which some clients decode.
-fn content_disposition(filename: &str) -> header::HeaderValue {
+fn content_disposition(disposition: &'static str, filename: &str) -> header::HeaderValue {
     let fallback: String = filename
         .chars()
         .map(|ch| match ch {
@@ -1413,11 +1460,30 @@ fn content_disposition(filename: &str) -> header::HeaderValue {
         })
         .collect();
     let value = format!(
-        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        "{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{}",
         urlencoding::encode(filename)
     );
     header::HeaderValue::from_str(&value)
-        .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"))
+        .unwrap_or_else(|_| header::HeaderValue::from_static(disposition))
+}
+
+// Bidi controls reorder how a name displays: "invoice\u{202E}fdp.exe" reads as
+// "invoiceexe.pdf". Control characters can hide or break up a name. Both go,
+// and the name is otherwise kept exactly as given.
+fn clean_filename(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|&ch| !hides_or_reorders(ch)).collect();
+    match cleaned.trim() {
+        "" => "file".to_string(),
+        trimmed => trimmed.to_string(),
+    }
+}
+
+fn hides_or_reorders(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        )
 }
 
 fn generate_delete_token() -> String {
@@ -1773,7 +1839,8 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow
     let expires_at: String = row.try_get("expires_at")?;
     Ok(UploadRecord {
         code: row.try_get("code")?,
-        original_filename: row.try_get("original_filename")?,
+        // Rows from before names were cleaned at upload display cleaned too
+        original_filename: clean_filename(&row.try_get::<String, _>("original_filename")?),
         size_bytes: row.try_get::<i64, _>("size_bytes")? as u64,
         sha256_hex: row.try_get("sha256_hex")?,
         created_at: parse_datetime(&created_at)?,
@@ -2350,7 +2417,25 @@ struct DownloadTemplate<'a> {
     download_url: String,
     download_page_url: String,
     sha256_hex: String,
+    kind: Option<&'static FileKind>,
+    kind_warning: Option<String>,
+    media: Option<MediaPreview>,
     preview: Option<TextPreview<'a>>,
+}
+
+// An upload the browser shows itself, from the inline variant of /raw. The
+// URL is a path so it stays same-origin whatever BASE_URL says.
+struct MediaPreview {
+    kind: Preview,
+    url: String,
+    // An image over MAX_IMAGE_PREVIEW_BYTES: linked like a PDF instead
+    too_big: bool,
+}
+
+impl MediaPreview {
+    fn linked(&self) -> bool {
+        self.kind == Preview::Pdf || self.too_big
+    }
 }
 
 // Past this many lines the preview is one plain block: a file of newlines
@@ -2450,6 +2535,11 @@ fn render_delete_page(record: &UploadRecord, config: &AppConfig) -> String {
 // Cap on how much of an upload we read to show inline on the download page.
 const INLINE_TEXT_LIMIT: u64 = 256 * 1024;
 
+// An <img> fetches the whole file on every page view, and a huge one can stall
+// the tab. Video and audio fetch only their metadata, so they have no cap.
+const MAX_IMAGE_PREVIEW_MB: u64 = 25;
+const MAX_IMAGE_PREVIEW_BYTES: u64 = MAX_IMAGE_PREVIEW_MB * 1024 * 1024;
+
 // Returns the upload's text when it is displayable: valid UTF-8 and not
 // binary (a NUL byte is the cheap, reliable "this is binary" signal).
 fn inline_text(bytes: &[u8]) -> Option<&str> {
@@ -2461,10 +2551,16 @@ fn inline_text(bytes: &[u8]) -> Option<&str> {
 fn render_download_page(
     record: &UploadRecord,
     base_url: &str,
-    inline: Option<&str>,
+    text: Option<&str>,
+    kind: Option<&'static FileKind>,
     config: &AppConfig,
 ) -> String {
     let encoded = urlencoding::encode(&record.original_filename);
+    let media = kind.and_then(|kind| kind.inline.as_ref()).map(|inline| MediaPreview {
+        kind: inline.preview,
+        url: format!("/raw/{}/{}?inline=1", record.code, encoded),
+        too_big: inline.preview == Preview::Image && record.size_bytes > MAX_IMAGE_PREVIEW_BYTES,
+    });
     DownloadTemplate {
         chrome: PageChrome::new(config),
         filename: record.original_filename.clone(),
@@ -2475,10 +2571,13 @@ fn render_download_page(
         download_url: format!("{base_url}/raw/{}/{}", record.code, encoded),
         download_page_url: format!("{base_url}/{}", record.code),
         sha256_hex: record.sha256_hex.clone(),
+        kind,
+        kind_warning: kind.and_then(|kind| media::name_mismatch(&record.original_filename, kind)),
+        media,
         // The template escapes the text into a <pre>; the copy button reads it
         // back from the element via data-copy-from, so the content is never
         // duplicated into an attribute.
-        preview: inline.map(TextPreview::new),
+        preview: text.map(TextPreview::new),
     }
     .render_page()
 }
@@ -2975,7 +3074,7 @@ mod tests {
     fn text_page(text: &str) -> String {
         let config = test_config(PathBuf::from("./data"));
         let record = sample_record("t.txt", text.len() as u64);
-        render_download_page(&record, "https://example.com", Some(text), &config)
+        render_download_page(&record, "https://example.com", Some(text), None, &config)
     }
 
     // The raw markup inside #file-contents.
@@ -3135,11 +3234,41 @@ mod tests {
     }
 
     #[test]
+    fn images_over_the_preview_cap_are_linked_not_loaded() {
+        let config = test_config(PathBuf::from("./data"));
+        let kind_of = |name: &str| {
+            let samples = media::tests::inline_samples();
+            let (_, bytes, _) = samples.into_iter().find(|(sample, ..)| *sample == name).unwrap();
+            media::sniff(bytes)
+        };
+        let page = |name: &str, size: u64, kind| {
+            render_download_page(&sample_record(name, size), "https://example.com", None, kind, &config)
+        };
+        let open = r#"<a class="btn btn-secondary" href="/raw/abc/scan.pdf?inline=1" target="_blank" rel="noopener">Open in browser</a>"#;
+        let note = "<p>Not previewed: images over 25 MB open in a new tab.</p>";
+        for (size, previewed) in [(MAX_IMAGE_PREVIEW_BYTES, true), (MAX_IMAGE_PREVIEW_BYTES + 1, false)] {
+            let html = page("scan.pdf", size, kind_of("pixel.png"));
+            assert_eq!(html.contains(r#"<img src="/raw/abc/scan.pdf?inline=1""#), previewed, "{size} bytes");
+            assert_eq!(html.contains(open), !previewed, "{size} bytes");
+            assert_eq!(html.contains(note), !previewed, "{size} bytes");
+            assert!(html.contains(r#"<span class="meta-fact">PNG image</span>"#), "{size} bytes");
+            assert!(html.contains("name says .pdf, but it is a PNG image."), "{size} bytes");
+            assert!(html.contains(r#"<details class="share">"#), "{size} bytes: folded either way");
+        }
+        // Players fetch only metadata, so no size is too big for them
+        for name in ["clip.mp4", "song.mp3"] {
+            let html = page(name, MAX_IMAGE_PREVIEW_BYTES * 8, kind_of(name));
+            assert!(html.contains(r#"controls preload="metadata""#), "{name}");
+            assert!(!html.contains("Open in browser") && !html.contains("Not previewed"), "{name}");
+        }
+    }
+
+    #[test]
     fn download_page_shows_a_readable_upload_time() {
         let mut record = sample_record("when.txt", 5);
         record.created_at = "2026-01-05T09:07:30.123456789Z".parse().unwrap();
         let config = test_config(PathBuf::from("./data"));
-        let html = render_download_page(&record, "https://example.com", None, &config);
+        let html = render_download_page(&record, "https://example.com", None, None, &config);
         assert!(
             html.contains(r#"<time datetime="2026-01-05T09:07:30Z">5 Jan 2026, 09:07 UTC</time>"#),
             "machine-readable datetime with a readable UTC fallback"
@@ -3498,14 +3627,35 @@ mod tests {
     #[test]
     fn content_disposition_has_an_ascii_fallback_and_the_exact_name() {
         assert_eq!(
-            content_disposition("my report.pdf"),
+            content_disposition("attachment", "my report.pdf"),
             "attachment; filename=\"my report.pdf\"; filename*=UTF-8''my%20report.pdf"
         );
         assert_eq!(
-            content_disposition("a\"b\\c%d/é\r\n.txt"),
+            content_disposition("attachment", "a\"b\\c%d/é\r\n.txt"),
             "attachment; filename=\"a_b_c_d____.txt\"; \
              filename*=UTF-8''a%22b%5Cc%25d%2F%C3%A9%0D%0A.txt"
         );
+    }
+
+    #[test]
+    fn clean_filename_drops_bidi_and_control_characters_and_nothing_else() {
+        assert_eq!(clean_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        let dropped = [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}', '\0', '\t', '\n', '\r',
+            '\u{1B}', '\u{7F}', '\u{80}', '\u{85}', '\u{9F}',
+        ];
+        for ch in dropped {
+            assert_eq!(clean_filename(&format!("a{ch}b.txt")), "ab.txt", "{ch:?}");
+        }
+        assert_eq!(clean_filename(&String::from_iter(dropped)), "file", "only control characters");
+        assert_eq!(clean_filename(""), "file");
+        assert_eq!(clean_filename(" \u{202E} "), "file");
+        assert_eq!(clean_filename("\t report.pdf \n"), "report.pdf");
+        // Joiners and non-Latin scripts are part of real names
+        for kept in ["résumé final (2).pdf", "東京.png", "family 👨\u{200D}👩\u{200D}👧.jpg", "می\u{200C}خواهم.txt", "ملف.pdf"] {
+            assert_eq!(clean_filename(kept), kept);
+        }
     }
 
     #[tokio::test]
@@ -4246,6 +4396,7 @@ mod tests {
             &record,
             "https://example.com",
             None,
+            None,
             &state.config,
         ));
         assert!(
@@ -4311,7 +4462,7 @@ mod tests {
             expires_at: Utc::now() + ChronoDuration::hours(3),
             delete_token: String::new(),
         };
-        let html = render_download_page(&record, "https://example.com", None, &state.config);
+        let html = render_download_page(&record, "https://example.com", None, None, &state.config);
         assert!(html.contains(r#"property="og:title""#));
         assert!(html.contains(r#"property="og:url""#));
         assert!(html.contains(r#"name="description""#));
@@ -4333,7 +4484,7 @@ mod tests {
             expires_at: Utc::now() + ChronoDuration::hours(1),
             delete_token: String::new(),
         };
-        let html = render_download_page(&record, "https://example.com", None, &state.config);
+        let html = render_download_page(&record, "https://example.com", None, None, &state.config);
         assert!(
             !html.contains(r#"onmouseover="x""#),
             "a bare quote must not break out of the content attribute"
@@ -5105,7 +5256,7 @@ mod tests {
             expires_at: Utc::now() + ChronoDuration::hours(1),
             delete_token: String::new(),
         };
-        let html = render_download_page(&record, "https://example.com", None, &state.config);
+        let html = render_download_page(&record, "https://example.com", None, None, &state.config);
         assert!(
             html.contains("{{download_url}}"),
             "the filename must render literally, not as the URL it names"
