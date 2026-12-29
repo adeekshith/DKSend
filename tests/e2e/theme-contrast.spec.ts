@@ -1,6 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { batch, shareBatch } from './collection-helpers';
 
 // The token-level contrast spec lives in tests/unit/contrast.test.mjs. This
 // checks the same property one layer out: what the browser actually computes
@@ -212,6 +213,47 @@ for (const colorScheme of ['light', 'dark'] as const) {
         const ratio = contrast(fg, bg);
         expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`)
           .toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    test('the collection page, its tiles and Download all are readable', async ({ page }) => {
+      const created = await shareBatch(page.request, batch(3, { images: 1 }));
+      await page.goto(created.page_url);
+      const card = await paintedColor(page, '.download-card', 'background-color');
+      const face = await paintedColor(page, '.tile-kind', 'background-color');
+      const download = '.file-head .btn-primary';
+      const pairs = [
+        ['heading', await paintedColor(page, '.file-meta h2', 'color'), card],
+        ['meta line', await paintedColor(page, '.file-meta p', 'color'), card],
+        ['tile name', await paintedColor(page, '.tile-name', 'color'), card],
+        ['tile size', await paintedColor(page, '.tile-size', 'color'), card],
+        ['tile kind', await paintedColor(page, '.tile-kind', 'color'), face],
+        ['Download all', await paintedColor(page, download, 'color'), await paintedColor(page, download, 'background-color')],
+      ];
+      for (const [what, fg, bg] of pairs) {
+        const ratio = contrast(fg, bg);
+        expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    test('the one-link option and its result card are readable', async ({ page }) => {
+      await page.goto('/');
+      await page.locator('#file').setInputFiles(batch(2, { images: 0 }));
+      const card = await paintedColor(page, '.card', 'background-color');
+      const pairs = [['one-link option', await paintedColor(page, '.check-row', 'color'), card]];
+      await page.click('button[type="submit"]');
+      await page.locator('.file-results summary').click();
+      const panel = await paintedColor(page, '.result', 'background-color');
+      pairs.push(
+        ['Delete all label', await paintedColor(page, '.file-card .row-label', 'color'), panel],
+        ['Delete all note', await paintedColor(page, '.result-note', 'color'), panel],
+        ['file list summary', await paintedColor(page, '.file-results summary', 'color'), panel],
+        ['file link', await paintedColor(page, '.file-results a', 'color'), panel],
+        ['file size', await paintedColor(page, '.file-results .file-size', 'color'), panel],
+      );
+      for (const [what, fg, bg] of pairs) {
+        const ratio = contrast(fg, bg);
+        expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(4.5);
       }
     });
 

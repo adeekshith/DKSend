@@ -17,6 +17,12 @@ class FakeCacheStorage {
   async delete(name) {
     return this.caches.delete(name);
   }
+  async has(name) {
+    return this.caches.has(name);
+  }
+  async keys() {
+    return [...this.caches.keys()];
+  }
 }
 
 class FakeCache {
@@ -58,7 +64,7 @@ function loadWorker(cacheStorage) {
       },
     },
   };
-  const code = readFileSync(new URL('../../static/sw.js', import.meta.url), 'utf8');
+  const code = readFileSync(new URL('../../src/sw.js', import.meta.url), 'utf8');
   const run = new Function('self', 'caches', 'Response', `${code}\nreturn { shareRecord, receiveShare };`);
   return { ...run(self, cacheStorage, WorkerResponse), listeners, calls };
 }
@@ -97,6 +103,9 @@ const locationOf = (response) => {
   return url.pathname + url.search;
 };
 
+// The id a stored share's page is sent to take it by
+const shareIdOf = (response) => new URL(response.headers.get('location')).searchParams.get('shared');
+
 describe('shared text', () => {
   const { sharedText } = loadPageHelpers();
 
@@ -104,9 +113,17 @@ describe('shared text', () => {
     assert.equal(sharedText({ title: 'Notes', text: 'Buy milk', url: 'https://example.com/a' }), 'Notes\nBuy milk\nhttps://example.com/a');
   });
 
-  it('drops a part an earlier one already holds, as when Android puts the link in text', () => {
+  it('drops a link the text already holds, as when Android repeats it there', () => {
     assert.equal(sharedText({ title: 'Example', text: 'Look: https://example.com/a', url: 'https://example.com/a' }), 'Example\nLook: https://example.com/a');
-    assert.equal(sharedText({ title: 'https://example.com/a', text: 'https://example.com/a', url: '' }), 'https://example.com/a');
+    assert.equal(sharedText({ title: 'https://example.com/a', text: '', url: 'https://example.com/a' }), 'https://example.com/a');
+  });
+
+  it('drops an exact repeat', () => {
+    assert.equal(sharedText({ title: 'Meeting at 3', text: 'Meeting at 3', url: '' }), 'Meeting at 3');
+  });
+
+  it('keeps a part that only appears inside an earlier one', () => {
+    assert.equal(sharedText({ title: 'Release notes for v2', text: 'v2', url: '' }), 'Release notes for v2\nv2');
   });
 
   it('skips empty and missing parts and trims each', () => {
@@ -127,6 +144,15 @@ describe('share target worker', () => {
       url: '',
       files: [{ key: '/share-target/file/0', name: 'a.jpg', type: 'image/jpeg' }],
     });
+  });
+
+  // Names as Chromium's formData() hands them over; Node's parser would
+  // already have decoded them
+  it('restores the quote and line breaks Chromium escapes in a file name', () => {
+    const { shareRecord } = loadWorker(new FakeCacheStorage());
+    const names = ['say %22hi%22.txt', 'two%0D%0Alines.txt', '100%25.txt'];
+    const { index } = shareRecord(shareForm({ files: names.map((name) => new File(['hi'], name)) }));
+    assert.deepEqual(index.files.map((file) => file.name), ['say "hi".txt', 'two\r\nlines.txt', '100%25.txt']);
   });
 
   it('answers only a POST to /share', async () => {
@@ -157,8 +183,9 @@ describe('share target worker', () => {
 
 describe('a share from the worker to the page', () => {
   const { takeShare } = loadPageHelpers();
+  const HOUR = 60 * 60 * 1000;
 
-  it('hands the page every file with its name, type and bytes, then forgets them', async () => {
+  it('hands its page every file with its name, type and bytes, then forgets them', async () => {
     const storage = new FakeCacheStorage();
     const { receiveShare } = loadWorker(storage);
     const form = shareForm({
@@ -166,14 +193,14 @@ describe('a share from the worker to the page', () => {
         new File(['first photo'], 'IMG_0001.jpg', { type: 'image/jpeg' }),
         new File(['второй'], 'заметка.txt', { type: 'text/plain' }),
       ],
-      title: 'ignored when files come along',
     });
 
     const response = await receiveShare(sharePost(form));
     assert.equal(response.status, 303);
-    assert.equal(locationOf(response), '/?shared=1');
+    const id = shareIdOf(response);
+    assert.match(id, /^\d+-[0-9a-f]{8}$/);
 
-    const share = await takeShare(storage);
+    const share = await takeShare(storage, id);
     assert.deepEqual(share.files.map((file) => [file.name, file.type]), [
       ['IMG_0001.jpg', 'image/jpeg'],
       ['заметка.txt', 'text/plain'],
@@ -182,27 +209,57 @@ describe('a share from the worker to the page', () => {
     assert.ok(share.files.every((file) => file instanceof File));
 
     assert.equal(storage.caches.size, 0, 'the share is deleted once taken');
-    assert.equal(await takeShare(storage), null, 'and fills the form only once');
+    assert.equal(await takeShare(storage, id), null, 'and fills the form only once');
   });
 
-  it('hands the page shared text with no files', async () => {
+  it('hands its page shared text with no files', async () => {
     const storage = new FakeCacheStorage();
     const { receiveShare } = loadWorker(storage);
-    await receiveShare(sharePost(shareForm({ title: 'Example', text: 'https://example.com/a', url: '' })));
-    const share = await takeShare(storage);
+    const response = await receiveShare(sharePost(shareForm({ title: 'Example', text: 'https://example.com/a', url: '' })));
+    const share = await takeShare(storage, shareIdOf(response));
     assert.deepEqual(share, { files: [], text: 'Example\nhttps://example.com/a' });
   });
 
-  it('replaces an earlier share nobody opened', async () => {
+  it('hands files and their text over together, for the page to say the text is left out', async () => {
     const storage = new FakeCacheStorage();
     const { receiveShare } = loadWorker(storage);
-    await receiveShare(sharePost(shareForm({ files: [new File(['1'], 'one.txt'), new File(['2'], 'two.txt')] })));
-    await receiveShare(sharePost(shareForm({ files: [new File(['3'], 'three.txt')] })));
-    const share = await takeShare(storage);
-    assert.deepEqual(share.files.map((file) => file.name), ['three.txt']);
+    const form = shareForm({ files: [new File(['x'], 'shot.png', { type: 'image/png' })], text: 'https://example.com/a' });
+    const share = await takeShare(storage, shareIdOf(await receiveShare(sharePost(form))));
+    assert.deepEqual(share.files.map((file) => file.name), ['shot.png']);
+    assert.equal(share.text, 'https://example.com/a');
   });
 
-  it('sends the page a failure, and keeps nothing, when storage runs out', async () => {
+  it('keeps two shares made at once apart, each for its own page', async () => {
+    const storage = new FakeCacheStorage();
+    const { receiveShare } = loadWorker(storage);
+    const [first, second] = await Promise.all([
+      receiveShare(sharePost(shareForm({ files: [new File(['1'], 'one.txt')] }))),
+      receiveShare(sharePost(shareForm({ files: [new File(['2'], 'two.txt')] }))),
+    ]);
+    assert.notEqual(shareIdOf(first), shareIdOf(second));
+    // The second page may well load first
+    const names = async (response) => (await takeShare(storage, shareIdOf(response))).files.map((file) => file.name);
+    assert.deepEqual(await names(second), ['two.txt']);
+    assert.deepEqual(await names(first), ['one.txt']);
+  });
+
+  it("drops shares nobody opened within an hour, and the first version's single cache", async () => {
+    const storage = new FakeCacheStorage();
+    const now = Date.now();
+    const stale = `dksend-share-${now - 2 * HOUR}-0000aaaa`;
+    const recent = `dksend-share-${now - 60 * 1000}-0000bbbb`;
+    for (const name of [stale, recent, 'dksend-share', 'unrelated-cache']) {
+      await storage.open(name);
+    }
+    const { receiveShare } = loadWorker(storage);
+    const response = await receiveShare(sharePost(shareForm({ text: 'new' })));
+    const names = await storage.keys();
+    assert.ok(!names.includes(stale) && !names.includes('dksend-share'), names.join());
+    assert.ok(names.includes(recent) && names.includes('unrelated-cache'), names.join());
+    assert.ok(names.includes(`dksend-share-${shareIdOf(response)}`));
+  });
+
+  it('sends the page a failure, and keeps nothing of that share, when storage runs out', async () => {
     const storage = new FakeCacheStorage({ failPut: (key) => key === '/share-target/file/1' });
     const { receiveShare } = loadWorker(storage);
     const form = shareForm({ files: [new File(['small'], 'a.txt'), new File(['too big'], 'b.mp4')] });
@@ -211,10 +268,12 @@ describe('a share from the worker to the page', () => {
     assert.equal(response.status, 303);
     assert.equal(locationOf(response), '/?shared=failed');
     assert.equal(storage.caches.size, 0, 'the part that fit is dropped');
-    assert.equal(await takeShare(storage), null);
   });
 
-  it('gives null when nothing was shared', async () => {
-    assert.equal(await takeShare(new FakeCacheStorage()), null);
+  it('gives null, and makes no cache, for an id with nothing stored', async () => {
+    const storage = new FakeCacheStorage();
+    assert.equal(await takeShare(storage, 'failed'), null);
+    assert.equal(await takeShare(storage, '1767000000000-deadbeef'), null);
+    assert.equal(storage.caches.size, 0);
   });
 });

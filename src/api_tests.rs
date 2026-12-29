@@ -1,7 +1,9 @@
 // Tests of the HTTP API as a client sees it: the OpenAPI contract, error
 // negotiation, the delete-token header, JSON file info, download validators,
-// inline previews and the upload's Location header.
+// inline previews and the upload's Location header. collection_tests.rs
+// shares the helpers.
 
+use super::collection_tests::{collect, expire_collection};
 use super::media::tests::{inline_samples, windows_exe, HTML_PAGE, PNG_1X1};
 use super::tests::{raw_request, test_app, test_state, upload_for_delete};
 use super::*;
@@ -19,42 +21,42 @@ thread_local! {
     pub(crate) static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-const JSON: &str = "application/json";
+pub(crate) const JSON: &str = "application/json";
 // axios's default: names JSON, reaches HTML only through */*
-const AXIOS: &str = "application/json, text/plain, */*";
-const CURL: &str = "*/*";
-const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+pub(crate) const AXIOS: &str = "application/json, text/plain, */*";
+pub(crate) const CURL: &str = "*/*";
+pub(crate) const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
 // upload_for_delete stores "delete me"
 const VICTIM_SHA256: &str = "bb99758d9f4dec9ecf3dc2651da1a2ccc1c7d311d37bf9ea06933886ef891691";
 const VICTIM_REPR_DIGEST: &str = "sha-256=:u5l1jZ9N7J7PPcJlHaGizMHH0xHTe/nqBpM4hu+JFpE=:";
 
-struct Reply {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Bytes,
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Bytes,
 }
 
 impl Reply {
-    fn header(&self, name: impl AsHeaderName) -> Option<&str> {
+    pub(crate) fn header(&self, name: impl AsHeaderName) -> Option<&str> {
         self.headers.get(name).map(|value| value.to_str().unwrap())
     }
 
-    fn media_type(&self) -> Option<&str> {
+    pub(crate) fn media_type(&self) -> Option<&str> {
         self.header(header::CONTENT_TYPE)
             .map(|value| value.split(';').next().unwrap().trim())
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_slice(&self.body)
             .unwrap_or_else(|_| panic!("{} is not JSON: {:?}", self.status, self.text()))
     }
 
-    fn assert_json_error(&self, status: StatusCode, code: &str) {
+    pub(crate) fn assert_json_error(&self, status: StatusCode, code: &str) {
         assert_eq!(self.status, status, "{:?}", self.text());
         assert_eq!(self.media_type(), Some("application/json"), "{status}: {:?}", self.text());
         let body = self.json();
@@ -63,14 +65,14 @@ impl Reply {
         assert!(body["error"]["message"].as_str().is_some_and(|message| !message.is_empty()));
     }
 
-    fn assert_not_json_error(&self, status: StatusCode, media_type: Option<&str>) {
+    pub(crate) fn assert_not_json_error(&self, status: StatusCode, media_type: Option<&str>) {
         assert_eq!(self.status, status, "{:?}", self.text());
         assert_eq!(self.media_type(), media_type, "{status}: {:?}", self.text());
         assert!(serde_json::from_slice::<Value>(&self.body).is_err(), "{status} must not be JSON");
     }
 }
 
-async fn send(app: &Router, request: Request<Body>) -> Reply {
+pub(crate) async fn send(app: &Router, request: Request<Body>) -> Reply {
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
@@ -78,7 +80,7 @@ async fn send(app: &Router, request: Request<Body>) -> Reply {
     Reply { status, headers, body }
 }
 
-fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: &'static str) -> Request<Body> {
+pub(crate) fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: &'static str) -> Request<Body> {
     let mut request = Request::builder().method(method).uri(uri);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -86,15 +88,15 @@ fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: &'static s
     request.body(Body::from(body)).unwrap()
 }
 
-fn get(uri: &str, accept: &str) -> Request<Body> {
+pub(crate) fn get(uri: &str, accept: &str) -> Request<Body> {
     request(Method::GET, uri, &[("accept", accept)], "")
 }
 
-fn put(uri: &str, body: &'static str) -> Request<Body> {
+pub(crate) fn put(uri: &str, body: &'static str) -> Request<Body> {
     request(Method::PUT, uri, &[("content-length", body.len().to_string().as_str())], body)
 }
 
-async fn expire(state: &AppState, code: &str) {
+pub(crate) async fn expire(state: &AppState, code: &str) {
     sqlx::query("UPDATE uploads SET expires_at = ? WHERE code = ?")
         .bind((Utc::now() - ChronoDuration::minutes(1)).to_rfc3339())
         .bind(code)
@@ -103,7 +105,7 @@ async fn expire(state: &AppState, code: &str) {
         .unwrap();
 }
 
-fn fill(path: &str, code: &str) -> String {
+pub(crate) fn fill(path: &str, code: &str) -> String {
     path.replace("{code}", code).replace("{filename}", "a.txt")
 }
 
@@ -448,7 +450,7 @@ const XML: &[u8] = b"<?xml version=\"1.0\"?><x:script xmlns:x=\"http://www.w3.or
 const OCTET: &str = "application/octet-stream";
 
 // Uploads `body` under `name` and returns its code
-async fn share(app: &Router, name: &str, body: &[u8]) -> String {
+pub(crate) async fn share(app: &Router, name: &str, body: &[u8]) -> String {
     let request = Request::put(format!("/?name={}", urlencoding::encode(name)))
         .header("content-length", body.len().to_string())
         .body(Body::from(body.to_vec()))
@@ -458,7 +460,7 @@ async fn share(app: &Router, name: &str, body: &[u8]) -> String {
     reply.json()["code"].as_str().unwrap().to_string()
 }
 
-async fn page(app: &Router, code: &str, name: &str) -> String {
+pub(crate) async fn page(app: &Router, code: &str, name: &str) -> String {
     let reply = send(app, get(&format!("/{code}/{}", urlencoding::encode(name)), BROWSER)).await;
     assert_eq!(reply.status, StatusCode::OK, "{name}");
     reply.text()
@@ -775,7 +777,7 @@ const SERVER_SOURCE: &str = include_str!("main.rs");
 const METHODS: [&str; 8] = ["get", "put", "post", "delete", "patch", "head", "options", "trace"];
 // Pages for people and the browser plumbing behind them, outside the API;
 // /static serves their assets
-const HTML_ONLY: [(&str, &str); 9] = [
+const HTML_ONLY: [(&str, &str); 10] = [
     ("/", "get"),
     ("/admin", "get"),
     ("/admin", "post"),
@@ -783,11 +785,12 @@ const HTML_ONLY: [(&str, &str); 9] = [
     ("/delete/{code}", "get"),
     ("/delete/{code}", "post"),
     ("/manifest.webmanifest", "get"),
+    ("/share", "get"),
     ("/share", "post"),
     ("/sw.js", "get"),
 ];
 // Fixed paths that shadow /{code}: a PUT to them is /{code}'s upload
-const SHADOWING_PATHS: [&str; 3] = ["/manifest.webmanifest", "/share", "/sw.js"];
+const SHADOWING_PATHS: [&str; 4] = ["/collections", "/manifest.webmanifest", "/share", "/sw.js"];
 // Server faults no test can provoke
 const UNPROVOKABLE: [&str; 2] = ["500", "503"];
 
@@ -1105,6 +1108,15 @@ async fn responses_match_the_openapi_spec() {
     send(&limited, put("/?name=a.txt", "x")).await; // spends the one upload
     send(&limited, get("/nope42", CURL)).await; // spends the one lookup
 
+    let created = contract.check(&app, "/collections", request(Method::POST, "/collections", &[], "")).await;
+    let collection = created.json()["code"].as_str().unwrap().to_string();
+    let collection_token = created.json()["delete_token"].as_str().unwrap().to_string();
+    let (lapsed, lapsed_token) = collect(&app, "").await;
+    expire_collection(&state, &lapsed).await;
+    contract.check(&app, "/collections", request(Method::POST, "/collections?expires=soon", &[], "")).await;
+    contract.check(&locked, "/collections", request(Method::POST, "/collections", &[], "")).await;
+    contract.check(&limited, "/collections", request(Method::POST, "/collections", &[], "")).await;
+
     let mut code = String::new();
     for (path, uri) in [("/", "/?name=a.txt"), ("/{code}", "/a.txt?name=")] {
         for output in ["", "&output=plain"] {
@@ -1120,6 +1132,17 @@ async fn responses_match_the_openapi_spec() {
             contract.check(&locked, path, put(&uri, "hello")).await;
             contract.check(&limited, path, put(&uri, "hello")).await;
             contract.check(&full, path, put(&uri, "hello")).await;
+
+            let join = |collection: &str, token: &str| {
+                let headers = [("content-length", "5"), ("x-collection-token", token)];
+                request(Method::PUT, &format!("{uri}&collection={collection}"), &headers, "hello")
+            };
+            let joined = contract.check(&app, path, join(&collection, &collection_token)).await;
+            assert_eq!(joined.status, StatusCode::CREATED);
+            contract.check(&app, path, join("nope42", &collection_token)).await;
+            contract.check(&app, path, join(&lapsed, &lapsed_token)).await;
+            let unproven = format!("{uri}&collection={collection}");
+            contract.check(&app, path, put(&unproven, "hello")).await;
         }
     }
 
@@ -1149,6 +1172,16 @@ async fn responses_match_the_openapi_spec() {
             contract.check(&app, path, get(&uri, BROWSER)).await;
             contract.check(&app, path, request(Method::GET, &uri, &[("range", "bytes=0-1")], "")).await;
         }
+    }
+
+    contract.check(&app, "/{code}", get(&format!("/{collection}"), JSON)).await;
+    contract.check(&app, "/{code}", get(&format!("/{collection}"), BROWSER)).await;
+    contract.check(&app, "/{code}/{filename}", get(&format!("/{collection}/a.txt"), BROWSER)).await;
+    contract.check(&app, "/zip/{code}", get(&format!("/zip/{collection}"), CURL)).await;
+    for accept in [JSON, CURL] {
+        contract.check(&app, "/zip/{code}", get("/zip/nope42", accept)).await;
+        contract.check(&app, "/zip/{code}", get(&format!("/zip/{lapsed}"), accept)).await;
+        contract.check(&limited, "/zip/{code}", get(&format!("/zip/{collection}"), accept)).await;
     }
 
     for path in ["/{code}", "/{code}/{filename}"] {

@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+
+{%- block head %}
+    <meta name="description" content="{{ heading }} — {{ total_size }}, expires in {{ expires_in }}">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="{{ heading }}">
+    <meta property="og:description" content="{{ total_size }} · expires in {{ expires_in }}">
+    <meta property="og:url" content="{{ page_url }}">
+{% endblock %}
+
+{% block content %}
+      <section class="card download-card">
+        <header class="file-head">
+          <div class="file-meta">
+            <h2>{{ heading }}</h2>
+            <p><span class="meta-fact">{{ total_size }}</span>&nbsp;· <span class="meta-fact">uploaded <time datetime="{{ created_at }}">{{ created_at_utc }}</time></span>&nbsp;· <span class="meta-fact expiry">expires in {{ expires_in }}</span></p>
+          </div>
+          {%- if !tiles.is_empty() %}
+          <div class="actions">
+            <a class="btn btn-primary" href="{{ zip_url }}">Download all (.zip)</a>
+          </div>
+          {%- endif %}
+        </header>
+        {%- if tiles.is_empty() %}
+        <p class="grid-empty">No files here yet.</p>
+        {%- else %}
+        {#- The width and height reserve each thumbnail's square before it
+            loads, so the grid never shifts; CSS scales it to the column. -#}
+        <ul class="file-grid">
+          {%- for tile in tiles %}
+          <li>
+            <a class="tile" href="{{ tile.page_path }}" title="{{ tile.name }}">
+              {%- if let Some(src) = tile.thumbnail %}
+              <img class="tile-face" src="{{ src }}" alt="" width="160" height="160" loading="lazy" decoding="async">
+              {%- else %}
+              <span class="tile-face tile-kind">{{ tile.kind }}</span>
+              {%- endif %}
+              <span class="tile-name">{{ tile.name }}</span>
+              <span class="tile-size">{{ tile.size }}</span>
+            </a>
+          </li>
+          {%- endfor %}
+        </ul>
+        {%- endif %}
+        <details class="share">
+          <summary>Share and verify <span class="hint">QR · link · curl</span></summary>
+          <div class="qr-block" role="img" aria-label="QR code for this share link" data-qr="{{ page_url }}"></div>
+          <div class="link-list">
+            <div class="link-row">
+              <span class="row-label">Page</span>
+              <input type="text" readonly value="{{ page_url }}">
+              <button type="button" class="btn btn-secondary" data-copy="{{ page_url }}">Copy</button>
+            </div>
+          </div>
+          <div class="code">
+            <div class="content-head">
+              <span class="code-label">curl</span>
+              <button type="button" class="btn btn-secondary btn-sm" data-copy-from="#curl-command">Copy</button>
+            </div>
+            {#- Each file's own page carries its SHA-256 and its own curl line. -#}
+            <pre id="curl-command">curl -fLOJ '{{ zip_url }}'</pre>
+          </div>
+        </details>
+      </section>
+{% endblock %}
+
+{% block scripts %}
+    <script src="/static/qr.js?v={{ chrome.asset_v }}" defer></script>
+    <script src="/static/app.js?v={{ chrome.asset_v }}" defer></script>
+{% endblock %}
