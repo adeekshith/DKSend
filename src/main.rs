@@ -499,7 +499,12 @@ fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/manifest.webmanifest", get(web_manifest).put(upload_handler_at_fixed_path))
         .route("/sw.js", get(service_worker).put(upload_handler_at_fixed_path))
-        .route("/share", post(share_without_worker).put(upload_handler_at_fixed_path))
+        .route(
+            "/share",
+            get(share_opened_directly)
+                .post(share_without_worker)
+                .put(upload_handler_at_fixed_path),
+        )
         .nest_service("/static", static_service)
         .route("/raw/{code}", get(raw_download_code))
         .route("/raw/{code}/{filename}", get(raw_download_named))
@@ -1037,7 +1042,7 @@ const MANIFEST_COLOR: &str = "#f4f4f2";
 fn web_manifest_json(config: &AppConfig) -> serde_json::Value {
     let icon = |file: &str, size: u32, purpose: &str| {
         json!({
-            "src": format!("/static/icons/{file}?v={}", asset_version()),
+            "src": format!("/static/{file}?v={}", asset_version()),
             "sizes": format!("{size}x{size}"),
             "type": "image/png",
             "purpose": purpose,
@@ -1082,10 +1087,10 @@ async fn web_manifest(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-// Served from the root because a worker controls only the paths below its
-// own URL, and revalidated on every fetch so an update reaches users rather
-// than sitting in /static's year-long cache.
-const SERVICE_WORKER: &str = include_str!("../static/sw.js");
+// Served from the root, and not from /static, because a worker controls only
+// the paths below its own URL; revalidated on every fetch so an update reaches
+// users rather than sitting in /static's year-long cache.
+const SERVICE_WORKER: &str = include_str!("sw.js");
 
 async fn service_worker() -> Response {
     (
@@ -1102,23 +1107,26 @@ async fn service_worker() -> Response {
 // worker was running (first visit, unsupported browser, cleared site data)
 // and the share is lost: the upload page says so, and loading it sets the
 // worker up for the next share.
-async fn share_without_worker(State(state): State<AppState>, body: Body) -> Redirect {
-    discard_body(body, state.config.max_file_size).await;
+async fn share_without_worker(body: Body) -> Redirect {
+    discard_body(body, SHARE_DRAIN_IDLE).await;
     Redirect::to("/?shared=unavailable")
 }
 
-// A browser still sending a body stalls on an answer that arrives first,
-// rather than following it. Stops after `limit` bytes so an endless body
-// can't hold the connection.
-async fn discard_body(body: Body, limit: u64) {
+// Nothing is at /share for a GET (a bookmark, an address typed in)
+async fn share_opened_directly() -> Redirect {
+    Redirect::to("/")
+}
+
+// Long enough for a phone's upload to stall and recover
+const SHARE_DRAIN_IDLE: Duration = Duration::from_secs(30);
+
+// A browser still sending a body doesn't follow an answer that arrives
+// first: it stalls, or shows a connection reset once the server hangs up.
+// So read to the end, however long the body, and give up only on a sender
+// that goes quiet for `idle`.
+async fn discard_body(body: Body, idle: Duration) {
     let mut stream = body.into_data_stream();
-    let mut read = 0;
-    while read < limit {
-        match stream.next().await {
-            Some(Ok(chunk)) => read += chunk.len() as u64,
-            _ => break,
-        }
-    }
+    while let Ok(Some(Ok(_))) = tokio::time::timeout(idle, stream.next()).await {}
 }
 
 // Hand-written; api_tests.rs holds it to the routes and to real responses
@@ -2392,10 +2400,10 @@ const STATIC_ASSETS: [&str; 9] = [
     "qr.js",
     "prism.js",
     "highlight.js",
-    "icons/icon-192.png",
-    "icons/icon-512.png",
-    "icons/icon-maskable-512.png",
-    "icons/apple-touch-icon.png",
+    "icon-192.png",
+    "icon-512.png",
+    "icon-maskable-512.png",
+    "apple-touch-icon.png",
 ];
 
 // Static assets are served immutable for a year, so the version in their URL
@@ -4624,10 +4632,10 @@ mod tests {
                 html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">"#),
                 "{uri} does not link the manifest"
             );
-            let touch_icon = format!(r#"<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v={}">"#, asset_version());
+            let touch_icon = format!(r#"<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v={}">"#, asset_version());
             assert!(html.contains(&touch_icon), "{uri} has no apple-touch-icon");
         }
-        let (status, headers, png) = get_from(&app, "/static/icons/apple-touch-icon.png").await;
+        let (status, headers, png) = get_from(&app, "/static/apple-touch-icon.png").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "image/png");
         assert_eq!(png_size(&png), "180x180");
@@ -4644,7 +4652,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
         assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
-        assert_eq!(body, std::fs::read("static/sw.js").unwrap());
+        assert_eq!(body, std::fs::read("src/sw.js").unwrap());
+        let (status, _, _) = get_from(&app, "/static/sw.js").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "one copy of the worker, at the root");
     }
 
     #[tokio::test]
@@ -4670,12 +4680,77 @@ mod tests {
         assert_eq!(std::fs::read_dir(files_dir).unwrap().count(), 0, "a share must never upload by itself");
     }
 
+    // Over a real connection, as a browser sends it: a body 64 times the
+    // upload limit must still be read to the end and answered with the redirect
     #[tokio::test]
-    async fn a_share_body_is_read_only_up_to_the_upload_limit() {
-        let endless = futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(axum::body::Bytes::from_static(&[0; 1024])));
-        tokio::time::timeout(Duration::from_secs(5), discard_body(Body::from_stream(endless), 1024 * 1024))
+    async fn a_share_over_the_upload_limit_still_gets_its_redirect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let size = 64 * state.config.max_file_size as usize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, test_app(state)).await });
+
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await?;
+            let head = format!(
+                "POST /share HTTP/1.1\r\nHost: test\r\n\
+                 Content-Type: multipart/form-data; boundary=x\r\nContent-Length: {size}\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await?;
+            let chunk = vec![0; 64 * 1024];
+            for _ in 0..size / chunk.len() {
+                stream.write_all(&chunk).await?;
+            }
+            let mut reply = Vec::new();
+            while !reply.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut buf = [0; 1024];
+                let read = stream.read(&mut buf).await?;
+                if read == 0 {
+                    break;
+                }
+                reply.extend_from_slice(&buf[..read]);
+            }
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&reply).to_ascii_lowercase())
+        };
+        let reply = tokio::time::timeout(Duration::from_secs(30), exchange)
             .await
-            .expect("stops at the limit");
+            .expect("the server reads the whole body")
+            .expect("the server keeps the connection up");
+        assert!(reply.starts_with("http/1.1 303"), "{reply}");
+        assert!(reply.contains("location: /?shared=unavailable"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_share_body_that_stops_arriving_is_given_up_on() {
+        let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"part")) })
+            .chain(futures_util::stream::pending());
+        tokio::time::timeout(Duration::from_secs(5), discard_body(Body::from_stream(stalled), Duration::from_millis(50)))
+            .await
+            .expect("gives up once the sender goes quiet");
+    }
+
+    #[tokio::test]
+    async fn opening_share_directly_goes_to_the_upload_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(test_state(tmp.path()).await);
+        let (status, headers, _) = get_from(&app, "/share").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/");
+    }
+
+    // #17 serves only /static/{name}, from a table of these files: a nested
+    // file would 404 there, and an unlisted one ships without being linked
+    #[test]
+    fn static_holds_exactly_the_assets_pages_link_to() {
+        let mut files: Vec<String> = std::fs::read_dir("static")
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let mut assets: Vec<String> = STATIC_ASSETS.iter().map(|name| name.to_string()).collect();
+        assets.sort();
+        assert_eq!(files, assets);
     }
 
     // The new fixed paths shadow /{code}, whose PUT uploads under that name

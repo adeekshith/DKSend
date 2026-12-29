@@ -177,31 +177,42 @@ document.addEventListener('click', async (event) => {
   setButtonState(button, ok);
 });
 
-// Shares from the system Share menu, as sw.js stores them under these names
-const SHARE_CACHE = 'dksend-share';
+// Shares from the system Share menu, as sw.js stores them: one cache per
+// share, named by the id the page gets as ?shared=<id>
+const SHARE_CACHE_PREFIX = 'dksend-share-';
 const SHARE_INDEX = '/share-target/index';
 const SHARE_NOTICES = {
   failed: "Your browser couldn't keep what you shared, most likely because it is bigger than the storage the browser has free. Choose the file here instead.",
   unavailable: "The share didn't come through because sharing wasn't set up in this browser yet. Share again, or choose the file here.",
+  textLeftOut: 'Only the files are uploaded: the text shared with them is left out.',
 };
 
-// Apps split a share across title, text and url differently (Android puts a
-// page's link in text), so keep each part once, in that order.
+// Apps split a share across title, text and url differently, and Android
+// repeats a page's link in text, so drop exact repeats and a link the text
+// already holds.
 const sharedText = ({ title, text, url }) => {
-  const kept = [];
-  for (const part of [title, text, url]) {
+  const parts = [];
+  for (const part of [title, text]) {
     const trimmed = (part || '').trim();
-    if (trimmed && !kept.some((earlier) => earlier.includes(trimmed))) {
-      kept.push(trimmed);
+    if (trimmed && !parts.includes(trimmed)) {
+      parts.push(trimmed);
     }
   }
-  return kept.join('\n');
+  const link = (url || '').trim();
+  if (link && !parts.some((part) => part.includes(link))) {
+    parts.push(link);
+  }
+  return parts.join('\n');
 };
 
-// Reads the stored share and deletes it, so it fills the form only once.
-// null when nothing is stored.
-const takeShare = async (cacheStorage) => {
-  const cache = await cacheStorage.open(SHARE_CACHE);
+// Reads the share stored under `id` and deletes it, so it fills the form
+// only once. null when there is none.
+const takeShare = async (cacheStorage, id) => {
+  const cacheName = SHARE_CACHE_PREFIX + id;
+  if (!(await cacheStorage.has(cacheName))) {
+    return null;
+  }
+  const cache = await cacheStorage.open(cacheName);
   const indexResponse = await cache.match(SHARE_INDEX);
   if (!indexResponse) {
     return null;
@@ -212,7 +223,7 @@ const takeShare = async (cacheStorage) => {
     const blob = await (await cache.match(key)).blob();
     files.push(new File([blob], name, { type }));
   }
-  await cacheStorage.delete(SHARE_CACHE);
+  await cacheStorage.delete(cacheName);
   return { files, text: sharedText(index) };
 };
 
@@ -360,28 +371,33 @@ if (uploadForm) {
   // Install and Share-to: the worker (sw.js) makes the page installable and
   // catches shares from the system Share menu, which land here as ?shared=.
   // The sender still picks expiry and token and presses Upload.
-  const showShareNotice = (message) => {
+  const showShareNotice = (message, tone = 'notice-danger') => {
     if (result) {
-      result.innerHTML = `<p class="notice-danger" role="alert">${escapeHtml(message)}</p>`;
+      result.innerHTML = `<p class="${tone}" role="alert">${escapeHtml(message)}</p>`;
       result.classList.remove('hidden');
     }
   };
 
+  // status is a share's id, or why there is none: sw.js sends "failed", the
+  // server "unavailable"
   const loadShare = async (status) => {
-    if (status !== '1') {
-      showShareNotice(SHARE_NOTICES[status] || SHARE_NOTICES.failed);
+    if (status === 'unavailable') {
+      showShareNotice(SHARE_NOTICES.unavailable);
       return;
     }
-    try {
-      const share = await takeShare(window.caches);
-      if (share?.files.length) {
-        setMode('file');
-        setSelectedFiles(wrapFiles(share.files));
-      } else if (share?.text && textInput) {
-        setMode('text');
-        textInput.value = share.text;
+    const share = await takeShare(window.caches, status).catch(() => null);
+    if (share?.files.length) {
+      setMode('file');
+      setSelectedFiles(wrapFiles(share.files));
+      // A notice rather than an extra .txt: the sender picked files, and the
+      // text is often a page title or link they never meant to send
+      if (share.text) {
+        showShareNotice(SHARE_NOTICES.textLeftOut, 'notice-warn');
       }
-    } catch (_) {
+    } else if (share?.text && textInput) {
+      setMode('text');
+      textInput.value = share.text;
+    } else {
       showShareNotice(SHARE_NOTICES.failed);
     }
   };
