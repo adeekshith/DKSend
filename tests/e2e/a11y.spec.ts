@@ -2,6 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { batch, dropFiles, shareBatch } from './collection-helpers';
 import { openWithWorker, shareFromMenu, tempFile } from './share-menu';
 import { startTokenServer, ExtraServer, TOKEN } from './servers';
 
@@ -93,6 +94,28 @@ for (const colorScheme of ['light', 'dark'] as const) {
       }
     });
 
+    test('a collection: its upload result, page, and delete page before and after', async ({ page }) => {
+      await page.goto('/');
+      await dropFiles(page, batch(4, { images: 2 }));
+      await page.click('button[type="submit"]');
+      await expect(page.locator('[data-result] h3')).toHaveText('Uploaded', { timeout: 20_000 });
+      await page.locator('[data-result] details.file-results summary').click();
+      await expectAccessible(page);
+
+      const created = await shareBatch(page.request, batch(6));
+      await page.goto(created.page_url);
+      await expect
+        .poll(() => page.locator('img.tile-face').evaluateAll((imgs) => imgs.every((img) => (img as HTMLImageElement).complete)))
+        .toBe(true);
+      await page.getByText('Share and verify').click();
+      await expectAccessible(page);
+      await page.goto(created.delete_url);
+      await expectAccessible(page);
+      await page.getByRole('button', { name: 'Delete all files' }).click();
+      await expect(page.locator('.card p')).toHaveText('All files deleted.');
+      await expectAccessible(page);
+    });
+
     test('the delete page, before and after deleting', async ({ page }) => {
       await page.goto((await share(page, 'doomed.txt', 'bye')).delete_url);
       await expectAccessible(page);
@@ -119,6 +142,9 @@ test.describe('at phone width', () => {
     await expectAccessible(page);
     const name = 'a-very-long-filename-with-no-spaces-to-break-on-anywhere-at-all.bin';
     await page.goto((await share(page, name, Buffer.from([0, 1, 2, 255]))).download_page_url);
+    await expectAccessible(page);
+    await page.goto((await shareBatch(page.request, batch(3))).page_url);
+    await page.getByText('Share and verify').click();
     await expectAccessible(page);
   });
 });
