@@ -50,6 +50,18 @@ curl -fs "$base/static/app.css" >/dev/null || fail "static assets are missing"
 jq -e '.openapi' <(curl -fs "$base/openapi.json") >/dev/null || fail "/openapi.json"
 ok "static assets and /openapi.json"
 
+curl -fs -D "$work/manifest.headers" "$base/manifest.webmanifest" >"$work/manifest.json" || fail "/manifest.webmanifest"
+grep -qi '^content-type: application/manifest+json' "$work/manifest.headers" || fail "the manifest's content type"
+jq -e '.share_target.action == "/share" and (.icons | length) >= 3' "$work/manifest.json" >/dev/null ||
+  fail "the manifest lacks its share target or icons"
+for icon in $(jq -r '.icons[].src' "$work/manifest.json"); do
+  [[ $(curl -fs -o /dev/null -w '%{content_type}' "$base$icon") == image/png ]] || fail "icon $icon"
+done
+[[ $(curl -fs -o /dev/null -w '%{content_type}' "$base/sw.js") == text/javascript* ]] || fail "/sw.js"
+[[ $(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -F files=@/dev/null "$base/share") == "303 $base/?shared=unavailable" ]] ||
+  fail "a share with no worker running is not sent back to the upload page"
+ok "manifest and its icons, /sw.js, and /share without a worker"
+
 head -c 1048576 /dev/urandom >"$work/payload"
 sha=$(sha256sum "$work/payload" | cut -d ' ' -f 1)
 
