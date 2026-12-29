@@ -24,7 +24,8 @@
           <tbody>
             {%- for row in uploads %}
             <tr>
-              <td><a href="/{{ row.code }}">{{ row.code }}</a></td>
+              <td><a href="/{{ row.code }}">{{ row.code }}</a>
+                {%- if let Some(collection) = row.collection %} <span class="admin-collection">in <a href="/{{ collection }}">{{ collection }}</a></span>{% endif %}</td>
               <td class="file-name">{{ row.filename }}</td>
               <td>{{ row.size }}</td>
               <td>{{ row.created }}</td>

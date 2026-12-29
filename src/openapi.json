@@ -4,13 +4,14 @@
     "title": "DKSend",
     "version": "1",
     "summary": "Temporary file sharing over plain HTTP, built for curl.",
-    "description": "Upload a file with PUT, share the code, download it raw or look it up as JSON, and delete it with its delete token.\n\nContent negotiation: uploads answer in JSON unless the client asks for `text/plain` (an `Accept` header or `?output=plain`). Every other endpoint answers errors, and `GET /{code}` its file info, in JSON when the client prefers `application/json` over `text/html`: a higher q-value, or the same q-value with `application/json` named and `text/html` only matched by a wildcard. curl's default `Accept: */*` and browsers keep plain-text and HTML errors.\n\nErrors in JSON always have the shape of the `Error` schema."
+    "description": "Upload a file with PUT, share the code, download it raw or look it up as JSON, and delete it with its delete token. To share many files under one code, create a collection and upload each file into it.\n\nContent negotiation: uploads answer in JSON unless the client asks for `text/plain` (an `Accept` header or `?output=plain`). Every other endpoint answers errors, and `GET /{code}` its file info, in JSON when the client prefers `application/json` over `text/html`: a higher q-value, or the same q-value with `application/json` named and `text/html` only matched by a wildcard. curl's default `Accept: */*` and browsers keep plain-text and HTML errors.\n\nErrors in JSON always have the shape of the `Error` schema."
   },
   "servers": [{ "url": "/", "description": "The server this document is served from." }],
   "security": [],
   "tags": [
     { "name": "uploads", "description": "Store a file and get its share code, links and delete token." },
     { "name": "files", "description": "Look up, download and delete an upload by its share code." },
+    { "name": "collections", "description": "One share code for many files: create a collection, upload files into it, then share its page or its zip. `GET /{code}` and the delete endpoints take a collection's code too." },
     { "name": "service", "description": "Health and this description." }
   ],
   "paths": {
@@ -25,7 +26,9 @@
           { "$ref": "#/components/parameters/Expires" },
           { "$ref": "#/components/parameters/Output" },
           { "$ref": "#/components/parameters/Format" },
-          { "$ref": "#/components/parameters/ContentLength" }
+          { "$ref": "#/components/parameters/ContentLength" },
+          { "$ref": "#/components/parameters/Collection" },
+          { "$ref": "#/components/parameters/CollectionToken" }
         ],
         "security": [{}, { "uploadToken": [] }, { "uploadBearer": [] }],
         "requestBody": { "$ref": "#/components/requestBodies/Upload" },
@@ -33,9 +36,12 @@
           "201": { "$ref": "#/components/responses/Uploaded" },
           "400": { "$ref": "#/components/responses/UploadError", "description": "`FILE_EMPTY`, `EXPIRY_INVALID` or `CONTENT_LENGTH_INVALID`." },
           "401": { "$ref": "#/components/responses/UploadError", "description": "`UNAUTHORIZED`: the server has `UPLOAD_TOKEN` set and the request carried no valid token." },
+          "403": { "$ref": "#/components/responses/UploadError", "description": "`FORBIDDEN`: `collection` was given without its delete token in `X-Collection-Token`." },
+          "404": { "$ref": "#/components/responses/UploadError", "description": "`NOT_FOUND`: no collection has the code in `collection`, or it was deleted while the file uploaded." },
+          "410": { "$ref": "#/components/responses/UploadError", "description": "`EXPIRED`: the collection has expired." },
           "413": { "$ref": "#/components/responses/UploadError", "description": "`FILE_TOO_LARGE`: over `MAX_FILE_SIZE`. A chunked upload is cut off when it crosses the limit, and nothing is kept." },
           "429": { "$ref": "#/components/responses/UploadRateLimited" },
-          "500": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_CHECK_FAILED`, `CODE_GENERATION_FAILED`, `FILE_STORE_FAILED`, `UPLOAD_STREAM_ERROR` or `DB_WRITE_FAILED`." },
+          "500": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_CHECK_FAILED`, `CODE_GENERATION_FAILED`, `FILE_STORE_FAILED`, `UPLOAD_STREAM_ERROR`, `DB_WRITE_FAILED` or `SERVER_ERROR`." },
           "507": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_FULL`: the upload would cross `MAX_TOTAL_STORAGE`." }
         }
       }
@@ -44,14 +50,20 @@
       "get": {
         "tags": ["files"],
         "operationId": "getFileInfo",
-        "summary": "Look up a file",
-        "description": "JSON clients get the file's metadata. Browsers and other clients are redirected to `/{code}/{filename}`, the download page.",
+        "summary": "Look up a file or a collection",
+        "description": "JSON clients get the file's metadata, or the collection's with each of its files. Browsers and other clients are redirected to `/{code}/{filename}`, a file's download page; a collection's page is here, at `/{code}`.",
         "parameters": [{ "$ref": "#/components/parameters/Code" }],
         "responses": {
-          "200": { "$ref": "#/components/responses/FileInfoJson" },
+          "200": {
+            "description": "The file's or collection's metadata, or a collection's page.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Shared" } },
+              "text/html": { "schema": { "type": "string" } }
+            }
+          },
           "307": { "$ref": "#/components/responses/CanonicalRedirect" },
-          "404": { "$ref": "#/components/responses/PageError", "description": "`NOT_FOUND`: no upload has this code." },
-          "410": { "$ref": "#/components/responses/PageError", "description": "`EXPIRED`: the upload has expired." },
+          "404": { "$ref": "#/components/responses/PageError", "description": "`NOT_FOUND`: no upload or collection has this code." },
+          "410": { "$ref": "#/components/responses/PageError", "description": "`EXPIRED`: the upload or collection has expired." },
           "429": { "$ref": "#/components/responses/PageRateLimited" },
           "500": { "$ref": "#/components/responses/PageError", "description": "`SERVER_ERROR`." }
         }
@@ -73,7 +85,9 @@
           { "$ref": "#/components/parameters/Expires" },
           { "$ref": "#/components/parameters/Output" },
           { "$ref": "#/components/parameters/Format" },
-          { "$ref": "#/components/parameters/ContentLength" }
+          { "$ref": "#/components/parameters/ContentLength" },
+          { "$ref": "#/components/parameters/Collection" },
+          { "$ref": "#/components/parameters/CollectionToken" }
         ],
         "security": [{}, { "uploadToken": [] }, { "uploadBearer": [] }],
         "requestBody": { "$ref": "#/components/requestBodies/Upload" },
@@ -81,23 +95,26 @@
           "201": { "$ref": "#/components/responses/Uploaded" },
           "400": { "$ref": "#/components/responses/UploadError", "description": "`FILE_EMPTY`, `EXPIRY_INVALID` or `CONTENT_LENGTH_INVALID`." },
           "401": { "$ref": "#/components/responses/UploadError", "description": "`UNAUTHORIZED`: the server has `UPLOAD_TOKEN` set and the request carried no valid token." },
+          "403": { "$ref": "#/components/responses/UploadError", "description": "`FORBIDDEN`: `collection` was given without its delete token in `X-Collection-Token`." },
+          "404": { "$ref": "#/components/responses/UploadError", "description": "`NOT_FOUND`: no collection has the code in `collection`, or it was deleted while the file uploaded." },
+          "410": { "$ref": "#/components/responses/UploadError", "description": "`EXPIRED`: the collection has expired." },
           "413": { "$ref": "#/components/responses/UploadError", "description": "`FILE_TOO_LARGE`: over `MAX_FILE_SIZE`. A chunked upload is cut off when it crosses the limit, and nothing is kept." },
           "429": { "$ref": "#/components/responses/UploadRateLimited" },
-          "500": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_CHECK_FAILED`, `CODE_GENERATION_FAILED`, `FILE_STORE_FAILED`, `UPLOAD_STREAM_ERROR` or `DB_WRITE_FAILED`." },
+          "500": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_CHECK_FAILED`, `CODE_GENERATION_FAILED`, `FILE_STORE_FAILED`, `UPLOAD_STREAM_ERROR`, `DB_WRITE_FAILED` or `SERVER_ERROR`." },
           "507": { "$ref": "#/components/responses/UploadError", "description": "`STORAGE_FULL`: the upload would cross `MAX_TOTAL_STORAGE`." }
         }
       },
       "delete": {
         "tags": ["files"],
         "operationId": "deleteFile",
-        "summary": "Delete a file",
-        "description": "Send the upload's `delete_token` as `?token=` or as `Authorization: Bearer <delete_token>`. The header keeps the token out of URLs and proxy logs. When both are sent, a non-empty `?token=` is used and the header is ignored.",
+        "summary": "Delete a file, or a collection and all its files",
+        "description": "Send the upload's or collection's `delete_token` as `?token=` or as `Authorization: Bearer <delete_token>`. The header keeps the token out of URLs and proxy logs. When both are sent, a non-empty `?token=` is used and the header is ignored. A collection's token deletes every file in it; a file's own token deletes only that file, which leaves its collection.",
         "parameters": [{ "$ref": "#/components/parameters/Code" }],
         "security": [{ "deleteTokenQuery": [] }, { "deleteBearer": [] }],
         "responses": {
           "200": { "$ref": "#/components/responses/Deleted" },
           "403": { "$ref": "#/components/responses/DeleteError", "description": "`FORBIDDEN`: wrong or missing delete token, or an upload from before delete tokens existed." },
-          "404": { "$ref": "#/components/responses/DeleteError", "description": "`NOT_FOUND`: no upload has this code, or it was already deleted." },
+          "404": { "$ref": "#/components/responses/DeleteError", "description": "`NOT_FOUND`: no upload or collection has this code, or it was already deleted." },
           "500": { "$ref": "#/components/responses/DeleteError", "description": "`SERVER_ERROR`." }
         }
       }
@@ -107,22 +124,22 @@
         "tags": ["files"],
         "operationId": "getFileInfoNamed",
         "summary": "Look up a file, or show its download page",
-        "description": "JSON clients get the file's metadata whatever the filename segment says. Other clients get the HTML download page, after a redirect if the filename is not the stored one.",
+        "description": "JSON clients get the file's metadata, or a collection's, whatever the filename segment says. Other clients get the HTML download page, after a redirect if the filename is not the stored one; a collection's code redirects to its page at `/{code}`.",
         "parameters": [
           { "$ref": "#/components/parameters/Code" },
           { "$ref": "#/components/parameters/Filename" }
         ],
         "responses": {
           "200": {
-            "description": "The file's metadata, or its download page.",
+            "description": "The file's or collection's metadata, or the file's download page.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/FileInfo" } },
+              "application/json": { "schema": { "$ref": "#/components/schemas/Shared" } },
               "text/html": { "schema": { "type": "string" } }
             }
           },
           "307": { "$ref": "#/components/responses/CanonicalRedirect" },
-          "404": { "$ref": "#/components/responses/PageError", "description": "`NOT_FOUND`: no upload has this code." },
-          "410": { "$ref": "#/components/responses/PageError", "description": "`EXPIRED`: the upload has expired." },
+          "404": { "$ref": "#/components/responses/PageError", "description": "`NOT_FOUND`: no upload or collection has this code." },
+          "410": { "$ref": "#/components/responses/PageError", "description": "`EXPIRED`: the upload or collection has expired." },
           "429": { "$ref": "#/components/responses/PageRateLimited" },
           "500": { "$ref": "#/components/responses/PageError", "description": "`SERVER_ERROR`." }
         }
@@ -187,15 +204,63 @@
       "delete": {
         "tags": ["files"],
         "operationId": "deleteFileByDeleteUrl",
-        "summary": "Delete a file through its delete_url",
-        "description": "`curl -X DELETE \"$delete_url\"`. Same rules as `DELETE /{code}`: `?token=` or `Authorization: Bearer <delete_token>`, and a non-empty `?token=` wins when both are sent. Opening the `delete_url` in a browser shows a confirmation page instead, which is not part of this API.",
+        "summary": "Delete a file or a collection through its delete_url",
+        "description": "`curl -X DELETE \"$delete_url\"`. Same rules as `DELETE /{code}`: `?token=` or `Authorization: Bearer <delete_token>`, and a non-empty `?token=` wins when both are sent; a collection's token deletes all its files. Opening the `delete_url` in a browser shows a confirmation page instead, which is not part of this API.",
         "parameters": [{ "$ref": "#/components/parameters/Code" }],
         "security": [{ "deleteTokenQuery": [] }, { "deleteBearer": [] }],
         "responses": {
           "200": { "$ref": "#/components/responses/Deleted" },
           "403": { "$ref": "#/components/responses/DeleteError", "description": "`FORBIDDEN`: wrong or missing delete token, or an upload from before delete tokens existed." },
-          "404": { "$ref": "#/components/responses/DeleteError", "description": "`NOT_FOUND`: no upload has this code, or it was already deleted." },
+          "404": { "$ref": "#/components/responses/DeleteError", "description": "`NOT_FOUND`: no upload or collection has this code, or it was already deleted." },
           "500": { "$ref": "#/components/responses/DeleteError", "description": "`SERVER_ERROR`." }
+        }
+      }
+    },
+    "/collections": {
+      "post": {
+        "tags": ["collections"],
+        "operationId": "createCollection",
+        "summary": "Create a collection",
+        "description": "An empty collection, for files uploaded with `?collection=<code>` and its `delete_token` in `X-Collection-Token`. Each file then expires with it, whatever its own `expires` says. Creating one needs the upload token, when the server has one, and counts as an upload for `RATE_LIMIT_UPLOADS_PER_MIN`. A collection still empty an hour after it was made, because its files were deleted or never came, is removed by the next cleanup. Always answers JSON.",
+        "parameters": [{ "$ref": "#/components/parameters/Expires" }],
+        "security": [{}, { "uploadToken": [] }, { "uploadBearer": [] }],
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "headers": { "Location": { "$ref": "#/components/headers/CollectionLocation" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CollectionCreated" } } }
+          },
+          "400": { "$ref": "#/components/responses/CollectionError", "description": "`EXPIRY_INVALID`." },
+          "401": { "$ref": "#/components/responses/CollectionError", "description": "`UNAUTHORIZED`: the server has `UPLOAD_TOKEN` set and the request carried no valid token." },
+          "429": {
+            "description": "`RATE_LIMITED`: over `RATE_LIMIT_UPLOADS_PER_MIN` for this client IP.",
+            "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": { "$ref": "#/components/responses/CollectionError", "description": "`CODE_GENERATION_FAILED` or `DB_WRITE_FAILED`." }
+        }
+      }
+    },
+    "/zip/{code}": {
+      "get": {
+        "tags": ["collections"],
+        "operationId": "downloadCollection",
+        "summary": "Download a collection as one zip",
+        "description": "Every file in the collection, uncompressed (stored) in a zip built as it is sent, with ZIP64 records once it passes 4 GiB. Entries are named after their files, with `/`, `\\` and `:` replaced by `_`, and a repeated name, ignoring case, numbered: `a.jpg`, `a (2).jpg`. The whole archive counts as one lookup for `RATE_LIMIT_LOOKUPS_PER_MIN`. It cannot be resumed: send no `Range`. HEAD answers with the same headers and no body.",
+        "parameters": [{ "$ref": "#/components/parameters/Code" }],
+        "responses": {
+          "200": {
+            "description": "The zip, as an attachment named `<code>.zip`.",
+            "headers": {
+              "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
+              "Content-Length": { "$ref": "#/components/headers/ContentLength" }
+            },
+            "content": { "application/zip": {} }
+          },
+          "404": { "$ref": "#/components/responses/DownloadError", "description": "`NOT_FOUND`: no collection has this code." },
+          "410": { "$ref": "#/components/responses/DownloadError", "description": "`EXPIRED`: the collection has expired." },
+          "429": { "$ref": "#/components/responses/DownloadRateLimited" },
+          "500": { "$ref": "#/components/responses/DownloadError", "description": "`SERVER_ERROR`." }
         }
       }
     },
@@ -272,6 +337,41 @@
           "download_page_url": { "type": "string", "format": "uri" },
           "raw_download_url": { "type": "string", "format": "uri" }
         }
+      },
+      "Collection": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A collection's metadata, and each of its files in the order they were added.",
+        "required": ["code", "page_url", "zip_url", "expires_at", "expires_in_seconds", "files"],
+        "properties": {
+          "code": { "$ref": "#/components/schemas/ShareCode" },
+          "page_url": { "type": "string", "format": "uri", "description": "`<base>/<code>`: the page with every file and Download all." },
+          "zip_url": { "type": "string", "format": "uri", "description": "`<base>/zip/<code>`: all the files as one zip." },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "expires_in_seconds": { "type": "integer" },
+          "files": { "type": "array", "items": { "$ref": "#/components/schemas/FileInfo" } }
+        }
+      },
+      "CollectionCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "success", "code", "page_url", "zip_url", "expires_at", "expires_in_seconds", "delete_token", "delete_url", "warning"
+        ],
+        "properties": {
+          "success": { "const": true },
+          "code": { "$ref": "#/components/schemas/ShareCode" },
+          "page_url": { "type": "string", "format": "uri", "description": "`<base>/<code>`; also sent as `Location`." },
+          "zip_url": { "type": "string", "format": "uri", "description": "`<base>/zip/<code>`." },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "expires_in_seconds": { "type": "integer" },
+          "delete_token": { "type": "string", "pattern": "^[A-Za-z0-9]{32}$", "description": "Send it as `X-Collection-Token` to upload into the collection. It also deletes the collection and every file in it, so keep it to yourself." },
+          "delete_url": { "type": "string", "format": "uri", "description": "`<base>/delete/<code>?token=<delete_token>`: send DELETE to it, or open it in a browser." },
+          "warning": { "type": ["string", "null"], "description": "Set when `expires` was clamped to the server's minimum or maximum." }
+        }
+      },
+      "Shared": {
+        "oneOf": [{ "$ref": "#/components/schemas/FileInfo" }, { "$ref": "#/components/schemas/Collection" }]
       },
       "DeleteResponse": {
         "type": "object",
@@ -413,6 +513,18 @@
         "description": "Answer 412 unless the file has one of these ETags.",
         "schema": { "type": "string" }
       },
+      "Collection": {
+        "name": "collection",
+        "in": "query",
+        "description": "A collection's code: the file joins it and expires with it, and `expires` is ignored. Needs `X-Collection-Token`.",
+        "schema": { "type": "string" }
+      },
+      "CollectionToken": {
+        "name": "X-Collection-Token",
+        "in": "header",
+        "description": "The `delete_token` from creating the collection named in `collection`, which proves the upload comes from its creator.",
+        "schema": { "type": "string" }
+      },
       "Inline": {
         "name": "inline",
         "in": "query",
@@ -433,14 +545,19 @@
         "description": "The upload's `download_page_url`.",
         "schema": { "type": "string", "format": "uri" }
       },
+      "CollectionLocation": {
+        "required": true,
+        "description": "The collection's `page_url`.",
+        "schema": { "type": "string", "format": "uri" }
+      },
       "RedirectLocation": {
         "required": true,
-        "description": "The download page under the stored filename.",
+        "description": "The download page under the stored filename, or a collection's page.",
         "schema": { "type": "string", "format": "uri" }
       },
       "RetryAfter": {
         "required": true,
-        "description": "Seconds to wait before retrying.",
+        "description": "Whole seconds until this client IP's limit has a request to spare: 60 divided by the per-minute limit, at most, rounded up.",
         "schema": { "type": "string", "pattern": "^[0-9]+$" }
       },
       "ETag": {
@@ -482,6 +599,11 @@
         "required": true,
         "schema": { "const": "bytes" }
       },
+      "ContentLength": {
+        "required": true,
+        "description": "The archive's exact size, known before the first byte is sent.",
+        "schema": { "type": "string", "pattern": "^[0-9]+$" }
+      },
       "LastModified": {
         "required": true,
         "description": "When the file was stored.",
@@ -512,12 +634,8 @@
           "text/plain": { "schema": { "type": "string", "minLength": 1 } }
         }
       },
-      "FileInfoJson": {
-        "description": "The file's metadata.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FileInfo" } } }
-      },
       "CanonicalRedirect": {
-        "description": "Not a JSON client: redirect to the download page under the stored filename.",
+        "description": "Not a JSON client: redirect to the download page under the stored filename, or to a collection's page.",
         "headers": { "Location": { "$ref": "#/components/headers/RedirectLocation" } }
       },
       "PageError": {
@@ -614,6 +732,10 @@
       "Deleted": {
         "description": "The file and its metadata are gone.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeleteResponse" } } }
+      },
+      "CollectionError": {
+        "description": "Not created. Always JSON.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
       },
       "DeleteError": {
         "description": "Not deleted. Delete errors are always JSON.",
