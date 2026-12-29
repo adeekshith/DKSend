@@ -399,10 +399,10 @@ if (uploadForm) {
     // The server-side expiry clamp is an adjustment, not a failure.
     const warning = data.warning ? `<p class="notice-warn">${escapeHtml(data.warning)}</p>` : '';
     const hashRow = data.sha256
-      ? `<div class="link-row hash-row"><span class="row-label">SHA-256</span><input type="text" readonly value="${escapeHtml(data.sha256)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.sha256)}">Copy</button></div>`
+      ? `<div class="link-row hash-row"><span class="row-label">SHA-256</span><input type="text" readonly value="${escapeHtml(data.sha256)}" aria-label="SHA-256"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.sha256)}">Copy</button></div>`
       : '';
     const deleteRow = data.delete_url
-      ? `<div class="link-row"><span class="row-label">Delete</span><input type="text" readonly value="${escapeHtml(data.delete_url)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.delete_url)}">Copy</button></div>`
+      ? `<div class="link-row"><span class="row-label">Delete</span><input type="text" readonly value="${escapeHtml(data.delete_url)}" aria-label="Delete link"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.delete_url)}">Copy</button></div>`
       : '';
     return `
       <div class="file-card">
@@ -415,12 +415,12 @@ if (uploadForm) {
         <div class="link-list">
           <div class="link-row">
             <span class="row-label">Page</span>
-            <input type="text" readonly value="${escapeHtml(data.download_page_url)}">
+            <input type="text" readonly value="${escapeHtml(data.download_page_url)}" aria-label="Page link">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.download_page_url)}">Copy</button>
           </div>
           <div class="link-row">
             <span class="row-label">Raw</span>
-            <input type="text" readonly value="${escapeHtml(data.raw_download_url)}">
+            <input type="text" readonly value="${escapeHtml(data.raw_download_url)}" aria-label="Raw link">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.raw_download_url)}">Copy</button>
           </div>
           ${hashRow}
