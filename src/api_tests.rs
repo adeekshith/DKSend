@@ -773,15 +773,21 @@ async fn upload_reply_points_location_at_the_download_page() {
 const SPEC_SOURCE: &str = include_str!("openapi.json");
 const SERVER_SOURCE: &str = include_str!("main.rs");
 const METHODS: [&str; 8] = ["get", "put", "post", "delete", "patch", "head", "options", "trace"];
-// Pages for people, outside the API; /static serves their assets
-const HTML_ONLY: [(&str, &str); 6] = [
+// Pages for people and the browser plumbing behind them, outside the API;
+// /static serves their assets
+const HTML_ONLY: [(&str, &str); 9] = [
     ("/", "get"),
     ("/admin", "get"),
     ("/admin", "post"),
     ("/admin/delete/{code}", "post"),
     ("/delete/{code}", "get"),
     ("/delete/{code}", "post"),
+    ("/manifest.webmanifest", "get"),
+    ("/share", "post"),
+    ("/sw.js", "get"),
 ];
+// Fixed paths that shadow /{code}: a PUT to them is /{code}'s upload
+const SHADOWING_PATHS: [&str; 3] = ["/manifest.webmanifest", "/share", "/sw.js"];
 // Server faults no test can provoke
 const UNPROVOKABLE: [&str; 2] = ["500", "503"];
 
@@ -923,6 +929,13 @@ fn every_route_is_in_the_openapi_spec() {
     let routed: BTreeSet<_> = routed_operations()
         .into_iter()
         .filter(|(path, _)| path != "/static" && !path.starts_with("/static/"))
+        .map(|(path, method)| {
+            if method == "put" && SHADOWING_PATHS.contains(&path.as_str()) {
+                ("/{code}".to_string(), method)
+            } else {
+                (path, method)
+            }
+        })
         .collect();
     let expected: BTreeSet<_> = documented.union(&html_only).cloned().collect();
     assert!(

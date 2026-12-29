@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, request::Parts, HeaderMap, Method, Request, StatusCode},
+    http::{header, request::Parts, HeaderMap, Method, Request, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, get_service, post},
     Router,
@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures_util::StreamExt;
 use rand::{distr::Alphanumeric, RngExt};
 use serde::Serialize;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -495,6 +496,9 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(upload_page).put(upload_handler))
         .route("/healthz", get(healthz))
+        .route("/manifest.webmanifest", get(web_manifest).put(upload_handler_at_fixed_path))
+        .route("/sw.js", get(service_worker).put(upload_handler_at_fixed_path))
+        .route("/share", post(share_without_worker).put(upload_handler_at_fixed_path))
         .nest_service("/static", static_service)
         .route("/raw/{code}", get(raw_download_code))
         .route("/raw/{code}/{filename}", get(raw_download_named))
@@ -984,6 +988,20 @@ async fn handle_upload(
     response
 }
 
+// Fixed top-level paths shadow /{code}, whose PUT uploads under the path's
+// name; this keeps `curl --upload-file ./sw.js host/sw.js` working.
+async fn upload_handler_at_fixed_path(
+    state: State<AppState>,
+    client_addr: ClientAddr,
+    headers: HeaderMap,
+    uri: Uri,
+    params: Query<UploadQuery>,
+    body: Body,
+) -> Response {
+    let name = uri.path().trim_start_matches('/').to_string();
+    upload_handler_named(state, client_addr, headers, Path(name), params, body).await
+}
+
 async fn upload_page(State(state): State<AppState>, headers: HeaderMap) -> Html<String> {
     // Pass base_url so the CLI quickstart snippet shows the actual server URL
     let base_url = resolve_base_url(&state.config, &headers);
@@ -1005,6 +1023,86 @@ async fn healthz(State(state): State<AppState>) -> Response {
         )
             .into_response(),
     }
+}
+
+// base.html's light theme-color. A manifest holds a single colour; once the
+// page loads, its prefers-color-scheme theme-color metas take over, so in dark
+// mode only the launch splash is light.
+const MANIFEST_COLOR: &str = "#f4f4f2";
+
+// Rendered, not a static file, so an instance installs under its own
+// BRAND_TITLE and the icon URLs carry the asset version. share_target puts
+// the installed app in the system Share menu; sw.js takes its POST.
+fn web_manifest_json(config: &AppConfig) -> serde_json::Value {
+    let icon = |file: &str, size: u32, purpose: &str| {
+        json!({
+            "src": format!("/static/icons/{file}?v={}", asset_version()),
+            "sizes": format!("{size}x{size}"),
+            "type": "image/png",
+            "purpose": purpose,
+        })
+    };
+    json!({
+        "id": "/",
+        "name": config.brand_title,
+        "short_name": config.brand_title,
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "theme_color": MANIFEST_COLOR,
+        "background_color": MANIFEST_COLOR,
+        "icons": [
+            icon("icon-192.png", 192, "any"),
+            icon("icon-512.png", 512, "any"),
+            icon("icon-maskable-512.png", 512, "maskable"),
+        ],
+        "share_target": {
+            "action": "/share",
+            "method": "POST",
+            "enctype": "multipart/form-data",
+            "params": {
+                "title": "title",
+                "text": "text",
+                "url": "url",
+                "files": [{ "name": "files", "accept": ["*/*"] }],
+            },
+        },
+    })
+}
+
+async fn web_manifest(State(state): State<AppState>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        web_manifest_json(&state.config).to_string(),
+    )
+        .into_response()
+}
+
+// Served from the root because a worker controls only the paths below its
+// own URL, and revalidated on every fetch so an update reaches users rather
+// than sitting in /static's year-long cache.
+const SERVICE_WORKER: &str = include_str!("../static/sw.js");
+
+async fn service_worker() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        SERVICE_WORKER,
+    )
+        .into_response()
+}
+
+// sw.js answers POST /share inside the browser. Reaching the server means no
+// worker was running (first visit, unsupported browser, cleared site data)
+// and the share is lost: the upload page says so, and loading it sets the
+// worker up for the next share.
+async fn share_without_worker() -> Redirect {
+    Redirect::to("/?shared=unavailable")
 }
 
 // Hand-written; api_tests.rs holds it to the routes and to real responses
@@ -2132,7 +2230,7 @@ fn duration_short(duration: Duration) -> String {
 }
 
 // Path segments with routing meaning must never be handed out as share codes
-const RESERVED_CODES: &[&str] = &["raw", "static", "healthz", "delete", "admin"];
+const RESERVED_CODES: &[&str] = &["raw", "static", "healthz", "delete", "admin", "share"];
 
 fn is_reserved_code(code: &str) -> bool {
     RESERVED_CODES.contains(&code)
@@ -2269,10 +2367,18 @@ trait RenderPage: askama::Template {
 }
 impl<T: askama::Template> RenderPage for T {}
 
-// Everything /static serves. Hashed together into one version, so a change to
-// any of them busts all three URLs — simpler than per-file versions and the
-// assets always ship as a set.
-const STATIC_ASSETS: [&str; 3] = ["app.css", "app.js", "qr.js"];
+// Every /static file a page or the manifest links to. Hashed together into
+// one version, so a change to any of them busts all their URLs — simpler than
+// per-file versions and the assets always ship as a set.
+const STATIC_ASSETS: [&str; 7] = [
+    "app.css",
+    "app.js",
+    "qr.js",
+    "icons/icon-192.png",
+    "icons/icon-512.png",
+    "icons/icon-maskable-512.png",
+    "icons/apple-touch-icon.png",
+];
 
 // Static assets are served immutable for a year, so the version in their URL
 // must change whenever their bytes do. Deriving it from a content hash removes
@@ -4317,7 +4423,7 @@ mod tests {
         );
     }
 
-    // One version for all three assets, so a page can never mix a fresh
+    // One version for every asset, so a page can never mix a fresh
     // stylesheet with a stale script.
     #[tokio::test]
     async fn every_asset_url_shares_one_version() {
@@ -4339,6 +4445,160 @@ mod tests {
         let version = versions.into_iter().next().unwrap();
         assert_eq!(version, asset_version());
         assert!(!version.is_empty(), "assets must carry a version");
+    }
+
+    async fn get_from(app: &Router, uri: &str) -> (StatusCode, HeaderMap, axum::body::Bytes) {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).header(header::ACCEPT, "text/html").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        (parts.status, parts.headers, body.collect().await.unwrap().to_bytes())
+    }
+
+    // Width and height from a PNG's IHDR chunk
+    fn png_size(bytes: &[u8]) -> String {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        let be = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        format!("{}x{}", be(16), be(20))
+    }
+
+    #[tokio::test]
+    async fn the_web_manifest_makes_an_installable_share_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(test_state(tmp.path()).await);
+
+        let (status, headers, body) = get_from(&app, "/manifest.webmanifest").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/manifest+json");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        let manifest: serde_json::Value = serde_json::from_slice(&body).expect("manifest is JSON");
+
+        for (field, value) in [
+            ("id", "/"),
+            ("name", "Test"),
+            ("short_name", "Test"),
+            ("start_url", "/"),
+            ("scope", "/"),
+            ("display", "standalone"),
+            ("theme_color", "#f4f4f2"),
+            ("background_color", "#f4f4f2"),
+        ] {
+            assert_eq!(manifest[field], value, "{field}");
+        }
+
+        let share = &manifest["share_target"];
+        assert_eq!(share["action"], "/share");
+        assert_eq!(share["method"], "POST");
+        assert_eq!(share["enctype"], "multipart/form-data");
+        assert_eq!(share["params"]["files"], json!([{ "name": "files", "accept": ["*/*"] }]));
+        for field in ["title", "text", "url"] {
+            assert_eq!(share["params"][field], field);
+        }
+
+        // Chrome installs only with a 192 px and a 512 px icon; Android wants
+        // a maskable one too, or it shrinks the icon onto a white disc
+        let mut icons = HashSet::new();
+        for icon in manifest["icons"].as_array().unwrap() {
+            let src = icon["src"].as_str().unwrap();
+            assert!(src.ends_with(&format!("?v={}", asset_version())), "{src} is unversioned");
+            let (status, headers, png) = get_from(&app, src).await;
+            assert_eq!(status, StatusCode::OK, "{src}");
+            assert_eq!(headers[header::CONTENT_TYPE], "image/png", "{src}");
+            assert_eq!(icon["type"], "image/png", "{src}");
+            assert_eq!(icon["sizes"], png_size(&png), "{src}");
+            icons.insert(format!("{} {}", icon["sizes"].as_str().unwrap(), icon["purpose"].as_str().unwrap()));
+        }
+        for wanted in ["192x192 any", "512x512 any", "512x512 maskable"] {
+            assert!(icons.contains(wanted), "no {wanted} icon in {icons:?}");
+        }
+    }
+
+    #[test]
+    fn the_app_installs_under_the_brand_title() {
+        let mut config = test_config(PathBuf::from("./data"));
+        config.brand_title = "My Share".to_string();
+        let manifest = web_manifest_json(&config);
+        assert_eq!(manifest["name"], "My Share");
+        assert_eq!(manifest["short_name"], "My Share");
+    }
+
+    #[tokio::test]
+    async fn every_page_links_the_manifest_and_a_home_screen_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(test_state(tmp.path()).await);
+
+        for uri in ["/", "/nope42"] {
+            let (_, _, body) = get_from(&app, uri).await;
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">"#),
+                "{uri} does not link the manifest"
+            );
+            let touch_icon = format!(r#"<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v={}">"#, asset_version());
+            assert!(html.contains(&touch_icon), "{uri} has no apple-touch-icon");
+        }
+        let (status, headers, png) = get_from(&app, "/static/icons/apple-touch-icon.png").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(png_size(&png), "180x180");
+    }
+
+    // A worker controls only the paths below its own URL, and a year-long
+    // cache would keep users on an old one
+    #[tokio::test]
+    async fn the_service_worker_is_served_from_the_root_and_revalidated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(test_state(tmp.path()).await);
+
+        let (status, headers, body) = get_from(&app, "/sw.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(body, std::fs::read("static/sw.js").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_share_no_worker_caught_lands_on_the_upload_page_with_a_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path()).await;
+        let files_dir = state.config.data_dir.join("files");
+        let app = test_app(state);
+
+        let body = "--x\r\nContent-Disposition: form-data; name=\"files\"; filename=\"a.jpg\"\r\n\
+                    Content-Type: image/jpeg\r\n\r\nnot really a jpeg\r\n--x--\r\n";
+        let response = app
+            .oneshot(
+                Request::post("/share")
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/?shared=unavailable");
+        assert_eq!(std::fs::read_dir(files_dir).unwrap().count(), 0, "a share must never upload by itself");
+    }
+
+    // The new fixed paths shadow /{code}, whose PUT uploads under that name
+    #[tokio::test]
+    async fn uploads_named_like_the_app_routes_still_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(test_state(tmp.path()).await);
+
+        for name in ["manifest.webmanifest", "sw.js", "share"] {
+            let response = app
+                .clone()
+                .oneshot(Request::put(format!("/{name}")).body(Body::from("hello")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "PUT /{name}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["filename"], name);
+        }
     }
 
     // render_upload_page passed a description to a template that had no slot
@@ -4800,7 +5060,7 @@ mod tests {
 
     #[test]
     fn reserved_codes_not_generated() {
-        for code in ["raw", "static", "healthz", "delete", "admin"] {
+        for code in ["raw", "static", "healthz", "delete", "admin", "share"] {
             assert!(is_reserved_code(code), "{code} must be reserved");
         }
         assert!(!is_reserved_code("abc12"));

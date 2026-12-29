@@ -195,7 +195,7 @@ function loadApp(dom, opts = {}) {
   const responses = opts.responses ? [...opts.responses] : [];
   const getResponse = () => (responses.length ? responses.shift() : { status: 200, json: SUCCESS_JSON });
   const FakeXHR = makeFakeXhrClass(getResponse, !!opts.manual);
-  const fakeNav = { clipboard: { writeText: async () => {} } };
+  const fakeNav = opts.navigator || { clipboard: { writeText: async () => {} } };
   const exposed = wrapped(document, fakeNav, undefined, opts.setTimeout || ((fn) => fn()), opts.window || {}, FakeXHR);
   return {
     exposed,
@@ -1034,5 +1034,113 @@ describe('download page upload time', () => {
     loadWithTimes([time]);
     assert.equal(time.textContent, SERVER_TEXT);
     assert.equal(time.title, '');
+  });
+});
+
+describe('a share arriving from the system Share menu', () => {
+  const { SHARE_CACHE, SHARE_INDEX } = loadApp(makeDom(), { expose: ['SHARE_CACHE', 'SHARE_INDEX'] }).exposed;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Cache Storage holding a share the way sw.js leaves it
+  const storedShare = ({ files = [], title = '', text = '', url = '' }) => {
+    const entries = new Map();
+    const index = { title, text, url, files: [] };
+    files.forEach((file, i) => {
+      const key = `/share-target/file/${i}`;
+      entries.set(key, file);
+      index.files.push({ key, name: file.name, type: file.type });
+    });
+    entries.set(SHARE_INDEX, new Blob([JSON.stringify(index)]));
+    const storage = {
+      names: new Set([SHARE_CACHE]),
+      async open(name) {
+        return { match: async (key) => (storage.names.has(name) && entries.has(key) ? new Response(entries.get(key)) : undefined) };
+      },
+      async delete(name) {
+        return storage.names.delete(name);
+      },
+    };
+    return storage;
+  };
+
+  const arrive = async (search, caches) => {
+    const dom = makeDom();
+    const replaced = [];
+    const window = { location: { search }, history: { replaceState: (...args) => replaced.push(args) }, caches };
+    loadApp(dom, { window });
+    await settle();
+    return { dom, replaced };
+  };
+
+  it('preselects shared files for upload, names kept, and cleans the URL', async () => {
+    const caches = storedShare({ files: [new File(['one'], 'IMG_0001.jpg', { type: 'image/jpeg' }), new File(['two'], 'IMG_0002.jpg', { type: 'image/jpeg' })] });
+    const { dom, replaced } = await arrive('?shared=1', caches);
+    assert.equal(dom.uploadForm.dataset.mode, 'file');
+    assert.equal(dom.spanEl.textContent, '2 files selected');
+    assert.ok(dom.filenameInput.disabled, 'two files keep their own names');
+    assert.deepEqual(replaced, [[null, '', '/']]);
+    assert.equal(caches.names.size, 0, 'the stored share is cleared');
+  });
+
+  it('uploads nothing until the sender presses Upload, then sends the shared bytes', async () => {
+    const dom = makeDom();
+    const window = { location: { search: '?shared=1' }, history: { replaceState() {} }, caches: storedShare({ files: [new File(['photo bytes'], 'IMG_0001.jpg', { type: 'image/jpeg' })] }) };
+    const ctx = loadApp(dom, { window });
+    await settle();
+    assert.equal(ctx.instances.length, 0);
+    assert.equal(dom.spanEl.textContent, 'IMG_0001.jpg');
+
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await settle();
+    const [url, { method, body }] = ctx.getLastFetch();
+    assert.equal(method, 'PUT');
+    assert.match(url, /name=IMG_0001\.jpg/);
+    assert.equal(await body.text(), 'photo bytes');
+  });
+
+  it('puts shared text, title and link into Text mode', async () => {
+    const caches = storedShare({ title: 'Example', text: 'Have a look', url: 'https://example.com/a' });
+    const { dom, replaced } = await arrive('?shared=1', caches);
+    assert.equal(dom.uploadForm.dataset.mode, 'text');
+    assert.equal(dom.textInput.value, 'Example\nHave a look\nhttps://example.com/a');
+    assert.equal(dom.spanEl.textContent, 'Drag & drop or click to choose a file');
+    assert.deepEqual(replaced, [[null, '', '/']]);
+  });
+
+  it('says why when the worker could not store the share', async () => {
+    const { dom, replaced } = await arrive('?shared=failed', storedShare({}));
+    assert.match(dom.resultDiv.innerHTML, /role="alert"/);
+    assert.match(dom.resultDiv.innerHTML, /bigger than the storage/);
+    assert.ok(!dom.resultDiv.classList.contains('hidden'));
+    assert.deepEqual(replaced, [[null, '', '/']]);
+  });
+
+  it('says why when no worker caught the share', async () => {
+    const { dom } = await arrive('?shared=unavailable', storedShare({}));
+    assert.match(dom.resultDiv.innerHTML, /Share again/);
+  });
+
+  it('reads a failure into an unreadable store', async () => {
+    const broken = { open: async () => { throw new Error('SecurityError'); } };
+    const { dom } = await arrive('?shared=1', broken);
+    assert.match(dom.resultDiv.innerHTML, /couldn&#39;t keep what you shared/);
+  });
+
+  it('leaves a page without ?shared= alone', async () => {
+    const caches = storedShare({ files: [new File(['x'], 'x.txt')] });
+    const { dom, replaced } = await arrive('', caches);
+    assert.deepEqual(replaced, []);
+    assert.equal(dom.spanEl.textContent, 'Drag & drop or click to choose a file');
+    assert.equal(dom.resultDiv.innerHTML, '');
+    assert.equal(caches.names.size, 1, 'a share is taken only on arrival');
+  });
+
+  it('registers the worker where the browser has them, and never throws where it does not', async () => {
+    const registered = [];
+    const navigator = { serviceWorker: { register: async (url) => { registered.push(url); throw new Error('blocked'); } } };
+    loadApp(makeDom(), { navigator });
+    await settle();
+    assert.deepEqual(registered, ['/sw.js']);
+    assert.doesNotThrow(() => loadApp(makeDom(), { navigator: {} }));
   });
 });
