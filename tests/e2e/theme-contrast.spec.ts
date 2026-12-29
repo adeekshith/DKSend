@@ -143,9 +143,11 @@ for (const colorScheme of ['light', 'dark'] as const) {
       }
     });
 
-    test('the kind label, the name warning and Open in browser are readable', async ({ page }) => {
-      const pdf = readFileSync(join(__dirname, 'fixtures', 'media', 'doc.pdf'));
-      const upload = await page.request.put('/?name=contrast.png', { data: pdf });
+    // An image over the 25 MB preview cap, named .pdf, has all four on one page
+    test('the kind label, the name warning, the preview note and Open in browser are readable', async ({ page }) => {
+      const png = readFileSync(join(__dirname, 'fixtures', 'media', 'clip.png'));
+      const overCap = Buffer.concat([png, Buffer.alloc(25 * 1024 * 1024 + 1 - png.length)]);
+      const upload = await page.request.put('/?name=contrast.pdf', { data: overCap });
       await page.goto((await upload.json()).download_page_url);
       await expect(page.locator('.file-meta .notice-warn')).toBeVisible();
       const card = await paintedColor(page, '.download-card', 'background-color');
@@ -153,6 +155,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       const pairs = [
         ['kind label', await paintedColor(page, '.file-meta .meta-fact', 'color'), card],
         ['name warning', await paintedColor(page, '.file-meta .notice-warn', 'color'), card],
+        ['preview note', await paintedColor(page, '.file-meta p:last-child', 'color'), card],
         [
           'Open in browser',
           await paintedColor(page, openButton, 'color'),

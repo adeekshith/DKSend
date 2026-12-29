@@ -2428,6 +2428,14 @@ struct DownloadTemplate<'a> {
 struct MediaPreview {
     kind: Preview,
     url: String,
+    // An image over MAX_IMAGE_PREVIEW_BYTES: linked like a PDF instead
+    too_big: bool,
+}
+
+impl MediaPreview {
+    fn linked(&self) -> bool {
+        self.kind == Preview::Pdf || self.too_big
+    }
 }
 
 // Past this many lines the preview is one plain block: a file of newlines
@@ -2527,6 +2535,11 @@ fn render_delete_page(record: &UploadRecord, config: &AppConfig) -> String {
 // Cap on how much of an upload we read to show inline on the download page.
 const INLINE_TEXT_LIMIT: u64 = 256 * 1024;
 
+// An <img> fetches the whole file on every page view, and a huge one can stall
+// the tab. Video and audio fetch only their metadata, so they have no cap.
+const MAX_IMAGE_PREVIEW_MB: u64 = 25;
+const MAX_IMAGE_PREVIEW_BYTES: u64 = MAX_IMAGE_PREVIEW_MB * 1024 * 1024;
+
 // Returns the upload's text when it is displayable: valid UTF-8 and not
 // binary (a NUL byte is the cheap, reliable "this is binary" signal).
 fn inline_text(bytes: &[u8]) -> Option<&str> {
@@ -2546,6 +2559,7 @@ fn render_download_page(
     let media = kind.and_then(|kind| kind.inline.as_ref()).map(|inline| MediaPreview {
         kind: inline.preview,
         url: format!("/raw/{}/{}?inline=1", record.code, encoded),
+        too_big: inline.preview == Preview::Image && record.size_bytes > MAX_IMAGE_PREVIEW_BYTES,
     });
     DownloadTemplate {
         chrome: PageChrome::new(config),
@@ -3217,6 +3231,36 @@ mod tests {
         assert!(!big.contains("content-block"), "too big to preview");
         assert!(big.contains(r#"<details class="share" open>"#), "so the share section is open");
         assert!(!big.contains(copy_preview));
+    }
+
+    #[test]
+    fn images_over_the_preview_cap_are_linked_not_loaded() {
+        let config = test_config(PathBuf::from("./data"));
+        let kind_of = |name: &str| {
+            let samples = media::tests::inline_samples();
+            let (_, bytes, _) = samples.into_iter().find(|(sample, ..)| *sample == name).unwrap();
+            media::sniff(bytes)
+        };
+        let page = |name: &str, size: u64, kind| {
+            render_download_page(&sample_record(name, size), "https://example.com", None, kind, &config)
+        };
+        let open = r#"<a class="btn btn-secondary" href="/raw/abc/scan.pdf?inline=1" target="_blank" rel="noopener">Open in browser</a>"#;
+        let note = "<p>Not previewed: images over 25 MB open in a new tab.</p>";
+        for (size, previewed) in [(MAX_IMAGE_PREVIEW_BYTES, true), (MAX_IMAGE_PREVIEW_BYTES + 1, false)] {
+            let html = page("scan.pdf", size, kind_of("pixel.png"));
+            assert_eq!(html.contains(r#"<img src="/raw/abc/scan.pdf?inline=1""#), previewed, "{size} bytes");
+            assert_eq!(html.contains(open), !previewed, "{size} bytes");
+            assert_eq!(html.contains(note), !previewed, "{size} bytes");
+            assert!(html.contains(r#"<span class="meta-fact">PNG image</span>"#), "{size} bytes");
+            assert!(html.contains("name says .pdf, but it is a PNG image."), "{size} bytes");
+            assert!(html.contains(r#"<details class="share">"#), "{size} bytes: folded either way");
+        }
+        // Players fetch only metadata, so no size is too big for them
+        for name in ["clip.mp4", "song.mp3"] {
+            let html = page(name, MAX_IMAGE_PREVIEW_BYTES * 8, kind_of(name));
+            assert!(html.contains(r#"controls preload="metadata""#), "{name}");
+            assert!(!html.contains("Open in browser") && !html.contains("Not previewed"), "{name}");
+        }
     }
 
     #[test]

@@ -142,6 +142,27 @@ test('Open in browser shows the PDF in a new tab, in Chromium with its PDF viewe
   }
 });
 
+test('an image over 25 MB is linked like a PDF, and the page never fetches it', async ({ page }) => {
+  const png = fixture('clip.png');
+  const overCap = Buffer.concat([png, Buffer.alloc(25 * 1024 * 1024 + 1 - png.length)]);
+  const { pageUrl, inlineUrl } = await share(page, 'scan.png', overCap);
+  const fetched: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.startsWith('/raw/')) fetched.push(request.url());
+  });
+  await page.goto(pageUrl);
+  await page.waitForLoadState('networkidle');
+  expect(fetched, 'no request for the image').toEqual([]);
+  await expect(page.locator('img, .media-preview')).toHaveCount(0);
+  await expect(page.locator('.file-head .actions').getByRole('link')).toHaveText(['Download', 'Open in browser']);
+  const openLink = page.getByRole('link', { name: 'Open in browser' });
+  await expect(openLink).toHaveAttribute('href', inlineUrl);
+  await expect(openLink).toHaveAttribute('target', '_blank');
+  await expect(page.locator('.file-meta p').nth(1)).toHaveText('Not previewed: images over 25 MB open in a new tab.');
+  await expect(metaLine(page)).toHaveText(/^PNG image\s·\s25\.0 MB\s·\s/);
+  await expect(shareSection(page)).not.toHaveAttribute('open');
+});
+
 test('Share and verify folds away on pages that show the file, and stays open for other binaries', async ({ page }) => {
   for (const file of ['clip.png', 'clip.mp4', 'clip.mp3', 'doc.pdf']) {
     await open(page, file, fixture(file));

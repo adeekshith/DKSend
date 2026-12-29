@@ -19,17 +19,20 @@
             {%- if let Some(warning) = kind_warning %}
             <p class="notice-warn">{{ warning }}</p>
             {%- endif %}
+            {%- if let Some(media) = media %}{% if media.too_big %}
+            <p>Not previewed: images over {{ MAX_IMAGE_PREVIEW_MB }} MB open in a new tab.</p>
+            {%- endif %}{% endif %}
           </div>
           <div class="actions">
             <a class="btn btn-primary" href="{{ download_url }}">Download</a>
-            {#- No embedded viewer: the PDF is sent with frame-ancestors 'none',
-                so a frame could not show it. -#}
-            {%- if let Some(media) = media %}{% if media.kind == Preview::Pdf %}
+            {#- No embedded viewer for a PDF: it is sent with frame-ancestors
+                'none', so a frame could not show it. -#}
+            {%- if let Some(media) = media %}{% if media.linked() %}
             <a class="btn btn-secondary" href="{{ media.url }}" target="_blank" rel="noopener">Open in browser</a>
             {%- endif %}{% endif %}
           </div>
         </header>
-        {%- if let Some(media) = media %}
+        {%- if let Some(media) = media %}{% if !media.linked() %}
         {%- match media.kind %}
         {%- when Preview::Image %}
         <div class="content-block media-preview">
@@ -45,7 +48,7 @@
         </div>
         {%- when Preview::Pdf %}
         {%- endmatch %}
-        {%- endif %}
+        {%- endif %}{% endif %}
         {%- if let Some(preview) = preview %}
         <div class="content-block">
           <div class="content-head">
