@@ -20,6 +20,9 @@ async function uploadAsOne(page: Page, paths: string[]) {
 }
 
 test.describe('one link for many files', () => {
+  // page.route cannot see requests that pass through the service worker
+  test.use({ serviceWorkers: 'block' });
+
   test('dropping 25 files gives one card with one link', async ({ page }) => {
     const paths = batch(25);
     const pageUrl = await uploadAsOne(page, paths);

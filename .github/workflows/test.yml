@@ -5,46 +5,167 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.100
-
-      - name: Cache cargo
-        uses: actions/cache@v6
+      - uses: dtolnay/rust-toolchain@1.100
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-
-      - name: Rust tests
-        run: cargo test
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - uses: actions/setup-node@v7
         with:
           node-version: '26'
-
-      - name: JS unit tests
-        run: node --test "tests/unit/*.test.mjs"
-
-      - name: Install Playwright
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - working-directory: tests/e2e
+        run: npm ci
+      - name: Type-check the e2e specs
         working-directory: tests/e2e
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium firefox webkit
-
-      - name: Build server
-        run: cargo build
-
-      - name: Playwright e2e tests
+        run: npx tsc -p .
+      - name: Validate src/openapi.json against the OpenAPI schema
         working-directory: tests/e2e
-        run: npx playwright test
+        run: npx validate-api ../../src/openapi.json
+
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  js-unit:
+    name: js-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - run: node --test "tests/unit/*.test.mjs"
+
+  server:
+    name: build server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dksend-debug
+          path: target/debug/dksend
+          retention-days: 1
+
+  browser:
+    name: ${{ matrix.name }}
+    needs: server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: e2e (chromium), project: chromium, browser: chromium }
+          - { name: e2e (firefox), project: firefox, browser: firefox }
+          - { name: e2e (webkit), project: webkit, browser: webkit }
+          - { name: e2e (mobile-chromium), project: mobile-chromium, browser: chromium }
+          - { name: a11y, project: a11y, browser: chromium }
+    defaults:
+      run:
+        working-directory: tests/e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dksend-debug
+          path: target/debug
+      # Artifacts do not keep the executable bit
+      - run: chmod +x ../../target/debug/dksend
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - run: npm ci
+      - id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - id: browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-${{ matrix.browser }}
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx playwright install-deps ${{ matrix.browser }}
+      - run: npx playwright test --project=${{ matrix.project }}
         env:
-          DATA_DIR: /tmp/dksend-test-data
+          SERVER_BIN: ${{ github.workspace }}/target/debug/dksend
+          DATA_DIR: ${{ runner.temp }}/dksend-e2e
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-${{ matrix.project }}
+          path: |
+            tests/e2e/playwright-report
+            tests/e2e/test-results
+          retention-days: 7
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: dksend:ci
+      - run: tests/smoke.sh dksend:ci
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - run: cargo llvm-cov --html
+      - name: Summarize
+        run: |
+          { echo '```'; cargo llvm-cov report --summary-only; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: target/llvm-cov/html
+          retention-days: 7

@@ -3,6 +3,7 @@ name = "dksend"
 version = "0.1.6"
 edition = "2024"
 rust-version = "1.100"
+publish = false
 
 [dependencies]
 anyhow = "1"

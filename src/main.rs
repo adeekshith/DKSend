@@ -1,24 +1,24 @@
 use axum::{
+    Router,
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{header, request::Parts, HeaderMap, Method, Request, StatusCode, Uri},
+    http::{HeaderMap, Method, Request, StatusCode, Uri, header, request::Parts},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, get_service, post},
-    Router,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures_util::StreamExt;
-use rand::{distr::Alphanumeric, RngExt};
+use rand::{RngExt, distr::Alphanumeric};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Pool, Row, Sqlite};
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -177,7 +177,12 @@ impl RateLimiter {
     }
 
     // The key's bucket, refilled up to now
-    fn with_bucket<T>(&self, key: &str, now: Instant, use_bucket: impl FnOnce(&mut Bucket) -> T) -> T {
+    fn with_bucket<T>(
+        &self,
+        key: &str,
+        now: Instant,
+        use_bucket: impl FnOnce(&mut Bucket) -> T,
+    ) -> T {
         let mut buckets = self.buckets.lock().unwrap_or_else(|err| err.into_inner());
         if buckets.len() > 10_000 {
             // A fully refilled bucket behaves like a fresh one, so it can go
@@ -220,9 +225,15 @@ async fn charge_misses(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let client = client_ip(request.headers(), client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        request.headers(),
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let response = next.run(request).await;
-    if let (Some(limiter), StatusCode::NOT_FOUND | StatusCode::GONE) = (&state.lookup_limiter, response.status()) {
+    if let (Some(limiter), StatusCode::NOT_FOUND | StatusCode::GONE) =
+        (&state.lookup_limiter, response.status())
+    {
         limiter.charge(&client);
     }
     response
@@ -253,7 +264,9 @@ impl IpNet {
     fn contains(&self, ip: IpAddr) -> bool {
         // to_canonical: a dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d
         let (net, ip, bits) = match (self.addr, ip.to_canonical()) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => (u32::from(net) as u128, u32::from(ip) as u128, 32),
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                (u32::from(net) as u128, u32::from(ip) as u128, 32)
+            }
             (IpAddr::V6(net), IpAddr::V6(ip)) => (u128::from(net), u128::from(ip), 128),
             _ => return false,
         };
@@ -269,7 +282,9 @@ fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpNet>, anyhow::Error> {
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             IpNet::parse(entry).ok_or_else(|| {
-                anyhow::anyhow!("TRUSTED_PROXIES: '{entry}' is not an IP or CIDR (e.g. 172.16.0.0/12)")
+                anyhow::anyhow!(
+                    "TRUSTED_PROXIES: '{entry}' is not an IP or CIDR (e.g. 172.16.0.0/12)"
+                )
             })
         })
         .collect()
@@ -296,7 +311,10 @@ fn client_ip(headers: &HeaderMap, addr: Option<&SocketAddr>, trusted: &[IpNet]) 
             break;
         }
         let hop = hop.trim();
-        match hop.parse::<IpAddr>().or_else(|_| hop.parse::<SocketAddr>().map(|addr| addr.ip())) {
+        match hop
+            .parse::<IpAddr>()
+            .or_else(|_| hop.parse::<SocketAddr>().map(|addr| addr.ip()))
+        {
             Ok(ip) => client = ip,
             // Unparsable entry: stay on the last trusted hop rather than guess
             Err(_) => break,
@@ -394,8 +412,7 @@ struct CollectionListing {
     files: Vec<FileInfo>,
 }
 
-#[derive(Clone)]
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct UploadResponse {
     success: bool,
     #[serde(flatten)]
@@ -622,7 +639,6 @@ async fn shutdown_signal() {
     eprintln!("DKSend: shutdown signal received, finishing in-flight requests");
 }
 
-
 // Asset URLs carry a content-derived version (see asset_version), so a cached
 // copy can never be stale: changed bytes mean a changed URL. Without this the
 // blanket no-store meant every page view re-fetched app.css, app.js, and the
@@ -631,18 +647,23 @@ const STATIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 fn build_router(state: AppState) -> Router {
     let misses = axum::middleware::from_fn_with_state(state.clone(), charge_misses);
-    let static_service = get_service(ServeDir::new("static")).layer(
-        SetResponseHeaderLayer::if_not_present(
+    let static_service =
+        get_service(ServeDir::new("static")).layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static(STATIC_CACHE_CONTROL),
-        ),
-    );
+        ));
 
     Router::new()
         .route("/", get(upload_page).put(upload_handler))
         .route("/healthz", get(healthz))
-        .route("/manifest.webmanifest", get(web_manifest).put(upload_handler_at_fixed_path))
-        .route("/sw.js", get(service_worker).put(upload_handler_at_fixed_path))
+        .route(
+            "/manifest.webmanifest",
+            get(web_manifest).put(upload_handler_at_fixed_path),
+        )
+        .route(
+            "/sw.js",
+            get(service_worker).put(upload_handler_at_fixed_path),
+        )
         .route(
             "/share",
             get(share_opened_directly)
@@ -653,7 +674,10 @@ fn build_router(state: AppState) -> Router {
         .route("/raw/{code}", get(raw_download_code))
         .route("/raw/{code}/{filename}", get(raw_download_named))
         .route("/zip/{code}", get(collection_zip))
-        .route("/collections", post(create_collection).put(upload_handler_at_fixed_path))
+        .route(
+            "/collections",
+            post(create_collection).put(upload_handler_at_fixed_path),
+        )
         .route("/openapi.json", get(openapi_spec))
         .route("/admin", get(admin_page).post(admin_list_action))
         .route("/admin/delete/{code}", post(admin_delete_action))
@@ -888,10 +912,15 @@ const EXPIRY_FORMAT: &str = "Expiry must be in the format <number><unit>, e.g. 3
 
 // The lifetime ?expires= asks for, clamped to the server's bounds with a
 // warning saying so; None when it does not parse
-fn requested_lifetime(expires: Option<&str>, config: &AppConfig) -> Option<(Duration, Option<String>)> {
+fn requested_lifetime(
+    expires: Option<&str>,
+    config: &AppConfig,
+) -> Option<(Duration, Option<String>)> {
     match expires {
         None => Some((config.default_expiry, None)),
-        Some(value) => parse_duration(value).ok().map(|duration| clamp_expiry(duration, config)),
+        Some(value) => parse_duration(value)
+            .ok()
+            .map(|duration| clamp_expiry(duration, config)),
     }
 }
 
@@ -922,13 +951,19 @@ async fn joinable_collection(
 ) -> Result<CollectionRecord, (StatusCode, &'static str, &'static str)> {
     let collection = match fetch_collection(&state.pool, code).await {
         Ok(Some(collection)) => collection,
-        Ok(None) => return Err((StatusCode::NOT_FOUND, "NOT_FOUND", "No collection has this code.")),
+        Ok(None) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "No collection has this code.",
+            ));
+        }
         Err(_) => {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "SERVER_ERROR",
                 "Could not load the collection.",
-            ))
+            ));
         }
     };
     let token = headers
@@ -969,9 +1004,15 @@ async fn handle_upload(
     body: Body,
 ) -> Response {
     let response_mode = upload_response_mode(&headers, &params);
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     match prepare_upload(&state, &headers, &params, &client, response_mode).await {
-        Ok(prepared) => store_upload(&state, &headers, &client, response_mode, prepared, body).await,
+        Ok(prepared) => {
+            store_upload(&state, &headers, &client, response_mode, prepared, body).await
+        }
         Err(refused) => {
             discard_unread_body(&headers, body, state.config.max_file_size).await;
             refused
@@ -1009,7 +1050,11 @@ async fn prepare_upload(
         Some(code) => match joinable_collection(state, code, headers).await {
             Ok(collection) => Some(collection),
             Err((status, code, message)) => {
-                log_access(&state.config, "upload", &[("ip", client), ("status", status.as_str())]);
+                log_access(
+                    &state.config,
+                    "upload",
+                    &[("ip", client), ("status", status.as_str())],
+                );
                 return Err(upload_error(response_mode, status, code, message));
             }
         },
@@ -1026,7 +1071,7 @@ async fn prepare_upload(
                     StatusCode::BAD_REQUEST,
                     "CONTENT_LENGTH_INVALID",
                     "Content-Length must be a valid number.",
-                ))
+                ));
             }
         },
         None => None,
@@ -1055,22 +1100,21 @@ async fn prepare_upload(
     // sweep_orphans deletes them. Concurrent uploads can each pass this check,
     // so the cap can overshoot by up to MAX_FILE_SIZE per in-flight upload.
     let storage_left = if let Some(cap) = state.config.max_total_storage {
-        let used = match sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads",
-        )
-        .fetch_one(&state.pool)
-        .await
-        {
-            Ok(value) => value.max(0) as u64,
-            Err(_) => {
-                return Err(upload_error(
-                    response_mode,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "STORAGE_CHECK_FAILED",
-                    "Could not check storage usage.",
-                ))
-            }
-        };
+        let used =
+            match sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads")
+                .fetch_one(&state.pool)
+                .await
+            {
+                Ok(value) => value.max(0) as u64,
+                Err(_) => {
+                    return Err(upload_error(
+                        response_mode,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "STORAGE_CHECK_FAILED",
+                        "Could not check storage usage.",
+                    ));
+                }
+            };
         let left = cap.saturating_sub(used);
         if content_length.is_some_and(|length| length > left) {
             return Err(storage_full(&state.config, response_mode, client));
@@ -1094,7 +1138,7 @@ async fn prepare_upload(
                     StatusCode::BAD_REQUEST,
                     "EXPIRY_INVALID",
                     EXPIRY_FORMAT,
-                ))
+                ));
             }
         },
     };
@@ -1107,7 +1151,7 @@ async fn prepare_upload(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CODE_GENERATION_FAILED",
                 "Could not allocate a share code. Please retry.",
-            ))
+            ));
         }
     };
 
@@ -1120,11 +1164,20 @@ async fn prepare_upload(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "FILE_STORE_FAILED",
                 "Could not store the uploaded file.",
-            ))
+            ));
         }
     };
 
-    Ok(PreparedUpload { collection, storage_left, filename, lifetime, warning, code, file_path, file })
+    Ok(PreparedUpload {
+        collection,
+        storage_left,
+        filename,
+        lifetime,
+        warning,
+        code,
+        file_path,
+        file,
+    })
 }
 
 async fn store_upload(
@@ -1135,7 +1188,16 @@ async fn store_upload(
     prepared: PreparedUpload,
     body: Body,
 ) -> Response {
-    let PreparedUpload { collection, storage_left, filename, lifetime, warning, code, file_path, mut file } = prepared;
+    let PreparedUpload {
+        collection,
+        storage_left,
+        filename,
+        lifetime,
+        warning,
+        code,
+        file_path,
+        mut file,
+    } = prepared;
     let mut size_written: u64 = 0;
     let mut hasher = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
@@ -1165,9 +1227,9 @@ async fn store_upload(
         }
         if storage_left.is_some_and(|left| size_written > left) {
             let _ = fs::remove_file(&file_path).await;
-            return storage_full(&state.config, response_mode, &client);
+            return storage_full(&state.config, response_mode, client);
         }
-        if let Err(_) = file.write_all(&chunk).await {
+        if file.write_all(&chunk).await.is_err() {
             let _ = fs::remove_file(&file_path).await;
             return upload_error(
                 response_mode,
@@ -1293,7 +1355,7 @@ async fn store_upload(
     }
     log_access(&state.config, "upload", &fields);
 
-    let base_url = resolve_base_url(&state.config, &headers);
+    let base_url = resolve_base_url(&state.config, headers);
     let delete_url = delete_url(&base_url, &record.code, &record.delete_token);
     let file = FileInfo::new(&record, &base_url, now);
     let download_page_url = file.download_page_url.clone();
@@ -1330,12 +1392,17 @@ async fn create_collection(
     headers: HeaderMap,
     Query(params): Query<CollectionQuery>,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let json = UploadResponseMode::Json;
     if let Some(refused) = refuse_upload(&state, &headers, &client, json, "collection") {
         return refused;
     }
-    let Some((lifetime, warning)) = requested_lifetime(params.expires.as_deref(), &state.config) else {
+    let Some((lifetime, warning)) = requested_lifetime(params.expires.as_deref(), &state.config)
+    else {
         return json_error(StatusCode::BAD_REQUEST, "EXPIRY_INVALID", EXPIRY_FORMAT);
     };
     let code = match generate_code(&state.pool, &state.config).await {
@@ -1345,7 +1412,7 @@ async fn create_collection(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CODE_GENERATION_FAILED",
                 "Could not allocate a share code. Please retry.",
-            )
+            );
         }
     };
     let now = Utc::now();
@@ -1373,20 +1440,24 @@ async fn create_collection(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CODE_GENERATION_FAILED",
                 "Could not allocate a share code. Please retry.",
-            )
+            );
         }
         Err(_) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "DB_WRITE_FAILED",
                 "Could not store the collection.",
-            )
+            );
         }
     }
     log_access(
         &state.config,
         "collection",
-        &[("ip", &client), ("status", "201"), ("code", &collection.code)],
+        &[
+            ("ip", &client),
+            ("status", "201"),
+            ("code", &collection.code),
+        ],
     );
 
     let base_url = resolve_base_url(&state.config, &headers);
@@ -1601,7 +1672,11 @@ async fn download_page(
     code: String,
     filename: Option<String>,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let json = prefers_json(&headers);
     let html = |status, message: &str| html_error(status, message, &state.config);
 
@@ -1633,7 +1708,7 @@ async fn download_page(
                 "NOT_FOUND",
                 "This file does not exist.",
                 html,
-            )
+            );
         }
         Err(_) => {
             return negotiated_error(
@@ -1642,7 +1717,7 @@ async fn download_page(
                 "SERVER_ERROR",
                 "Something went wrong while loading this file.",
                 html,
-            )
+            );
         }
     };
 
@@ -1652,14 +1727,28 @@ async fn download_page(
             "page",
             &[("ip", &client), ("status", "410"), ("code", &code)],
         );
-        return negotiated_error(json, StatusCode::GONE, "EXPIRED", shared.gone_message(), html);
+        return negotiated_error(
+            json,
+            StatusCode::GONE,
+            "EXPIRED",
+            shared.gone_message(),
+            html,
+        );
     }
 
     let base_url = resolve_base_url(&state.config, &headers);
     let record = match shared {
         Shared::File(record) => record,
         Shared::Collection(collection) => {
-            return collection_page(&state, &client, json, collection, filename.is_some(), &base_url).await
+            return collection_page(
+                &state,
+                &client,
+                json,
+                collection,
+                filename.is_some(),
+                &base_url,
+            )
+            .await;
         }
     };
     // The filename in the URL is cosmetic, so JSON clients get no redirect
@@ -1669,7 +1758,10 @@ async fn download_page(
             "page",
             &[("ip", &client), ("status", "200"), ("code", &code)],
         );
-        return json_response(StatusCode::OK, &FileInfo::new(&record, &base_url, Utc::now()));
+        return json_response(
+            StatusCode::OK,
+            &FileInfo::new(&record, &base_url, Utc::now()),
+        );
     }
 
     let canonical_filename = record.original_filename.clone();
@@ -1689,7 +1781,11 @@ async fn download_page(
     // Read small files whole so text can be shown inline; of anything larger
     // only the head that tells its kind, to keep a big upload out of memory.
     let text_fits = record.size_bytes <= INLINE_TEXT_LIMIT;
-    let read_limit = if text_fits { INLINE_TEXT_LIMIT } else { media::SNIFF_LEN };
+    let read_limit = if text_fits {
+        INLINE_TEXT_LIMIT
+    } else {
+        media::SNIFF_LEN
+    };
     let contents = read_prefix(&upload_file_path(&state.config, &record.code), read_limit)
         .await
         .ok();
@@ -1726,7 +1822,7 @@ async fn collection_page(
                 "SERVER_ERROR",
                 "Something went wrong while loading these files.",
                 |status, message| html_error(status, message, &state.config),
-            )
+            );
         }
     };
     if !json && named {
@@ -1735,22 +1831,40 @@ async fn collection_page(
     log_access(
         &state.config,
         "page",
-        &[("ip", client), ("status", "200"), ("code", &collection.code)],
+        &[
+            ("ip", client),
+            ("status", "200"),
+            ("code", &collection.code),
+        ],
     );
     if json {
         let now = Utc::now();
         let listing = CollectionListing {
             collection: CollectionInfo::new(&collection, base_url, now),
-            files: files.iter().map(|file| FileInfo::new(file, base_url, now)).collect(),
+            files: files
+                .iter()
+                .map(|file| FileInfo::new(file, base_url, now))
+                .collect(),
         };
         return json_response(StatusCode::OK, &listing);
     }
     let mut kinds = Vec::with_capacity(files.len());
     for file in &files {
-        let head = read_prefix(&upload_file_path(&state.config, &file.code), media::SNIFF_LEN).await;
+        let head = read_prefix(
+            &upload_file_path(&state.config, &file.code),
+            media::SNIFF_LEN,
+        )
+        .await;
         kinds.push(head.ok().as_deref().and_then(media::sniff));
     }
-    Html(render_collection_page(&collection, &files, &kinds, base_url, &state.config)).into_response()
+    Html(render_collection_page(
+        &collection,
+        &files,
+        &kinds,
+        base_url,
+        &state.config,
+    ))
+    .into_response()
 }
 
 // Download all: one lookup for the whole archive, however many files
@@ -1760,13 +1874,27 @@ async fn collection_zip(
     headers: HeaderMap,
     Path(code): Path<String>,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let json = prefers_json(&headers);
     let log = |status: &str| {
-        log_access(&state.config, "zip", &[("ip", &client), ("status", status), ("code", &code)]);
+        log_access(
+            &state.config,
+            "zip",
+            &[("ip", &client), ("status", status), ("code", &code)],
+        );
     };
     let server_error = || {
-        negotiated_error(json, StatusCode::INTERNAL_SERVER_ERROR, "SERVER_ERROR", "Server error.", plain_error)
+        negotiated_error(
+            json,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SERVER_ERROR",
+            "Server error.",
+            plain_error,
+        )
     };
 
     if let Some(wait) = blocked(&state.lookup_limiter, &client) {
@@ -1787,7 +1915,13 @@ async fn collection_zip(
         Ok(Some(collection)) => collection,
         Ok(None) => {
             log("404");
-            return negotiated_error(json, StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", plain_error);
+            return negotiated_error(
+                json,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Not found.",
+                plain_error,
+            );
         }
         Err(_) => return server_error(),
     };
@@ -1838,7 +1972,10 @@ async fn collection_zip(
         .status(status)
         .header(header::CONTENT_TYPE, "application/zip")
         .header(header::CONTENT_LENGTH, range.end - range.start)
-        .header(header::CONTENT_DISPOSITION, content_disposition("attachment", &format!("{code}.zip")))
+        .header(
+            header::CONTENT_DISPOSITION,
+            content_disposition("attachment", &format!("{code}.zip")),
+        )
         .header(header::CACHE_CONTROL, "private, max-age=0")
         .header(header::ETAG, &etag)
         .header(header::ACCEPT_RANGES, "bytes");
@@ -1868,8 +2005,13 @@ fn requested_range(headers: &HeaderMap, etag: &str, len: u64) -> ByteRange {
     else {
         return ByteRange::Whole;
     };
-    let stale = headers.get(header::IF_RANGE).is_some_and(|validator| validator.as_bytes() != etag.as_bytes());
-    let Some((first, last)) = spec.split_once('-').filter(|_| !stale && !spec.contains(',')) else {
+    let stale = headers
+        .get(header::IF_RANGE)
+        .is_some_and(|validator| validator.as_bytes() != etag.as_bytes());
+    let Some((first, last)) = spec
+        .split_once('-')
+        .filter(|_| !stale && !spec.contains(','))
+    else {
         return ByteRange::Whole;
     };
     let range = match (first.trim().parse::<u64>(), last.trim().parse::<u64>()) {
@@ -1935,7 +2077,11 @@ async fn raw_download(
     code: String,
     params: RawQuery,
 ) -> Response {
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let json = prefers_json(&headers);
     let not_found = || {
         log_access(
@@ -1943,11 +2089,21 @@ async fn raw_download(
             "download",
             &[("ip", &client), ("status", "404"), ("code", &code)],
         );
-        negotiated_error(json, StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", plain_error)
+        negotiated_error(
+            json,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Not found.",
+            plain_error,
+        )
     };
 
     if let Some(wait) = blocked(&state.lookup_limiter, &client) {
-        log_access(&state.config, "download", &[("ip", &client), ("status", "429")]);
+        log_access(
+            &state.config,
+            "download",
+            &[("ip", &client), ("status", "429")],
+        );
         return rate_limited(
             negotiated_error(
                 json,
@@ -1970,7 +2126,7 @@ async fn raw_download(
                 "SERVER_ERROR",
                 "Server error.",
                 plain_error,
-            )
+            );
         }
     };
 
@@ -2004,7 +2160,9 @@ async fn raw_download(
         served.map(|response| response.map(Body::new))
     };
     let decided = validators.as_ref().and_then(|validators| {
-        let mut response = validators.decide_preconditions(&mut headers)?.into_response();
+        let mut response = validators
+            .decide_preconditions(&mut headers)?
+            .into_response();
         validators.apply(response.headers_mut());
         Some(response)
     });
@@ -2037,7 +2195,11 @@ async fn raw_download(
     log_access(
         &state.config,
         "download",
-        &[("ip", &client), ("status", status.as_str()), ("code", &code)],
+        &[
+            ("ip", &client),
+            ("status", status.as_str()),
+            ("code", &code),
+        ],
     );
     // Everyone else keeps ServeFile's bodiless 412 and 416
     match status {
@@ -2086,7 +2248,10 @@ async fn raw_download(
         }
         None => ("application/octet-stream", "attachment"),
     };
-    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
     headers.insert(
         header::CONTENT_DISPOSITION,
         content_disposition(disposition, &record.original_filename),
@@ -2114,7 +2279,11 @@ async fn inline_type(path: &std::path::Path) -> Option<&'static media::Inline> {
 
 async fn read_prefix(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path).await?.take(limit).read_to_end(&mut bytes).await?;
+    File::open(path)
+        .await?
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .await?;
     Ok(bytes)
 }
 
@@ -2139,8 +2308,11 @@ impl HashValidators {
             .ok()?;
         Some(HashValidators {
             etag: header::HeaderValue::from_str(&format!("\"{hex}\"")).ok()?,
-            repr_digest: header::HeaderValue::from_str(&format!("sha-256=:{}:", BASE64.encode(digest)))
-                .ok()?,
+            repr_digest: header::HeaderValue::from_str(&format!(
+                "sha-256=:{}:",
+                BASE64.encode(digest)
+            ))
+            .ok()?,
         })
     }
 
@@ -2175,7 +2347,11 @@ impl HashValidators {
         let list = list.to_str().unwrap_or_default();
         list.trim() == "*"
             || list.split(',').map(str::trim).any(|tag| {
-                let tag = if weak { tag.strip_prefix("W/").unwrap_or(tag) } else { tag };
+                let tag = if weak {
+                    tag.strip_prefix("W/").unwrap_or(tag)
+                } else {
+                    tag
+                };
                 tag.as_bytes() == self.etag.as_bytes()
             })
     }
@@ -2250,10 +2426,11 @@ async fn delete_collection(state: &AppState, code: &str) -> Result<(), anyhow::E
         .bind(code)
         .execute(&state.pool)
         .await?;
-    let files = sqlx::query_scalar::<_, String>("DELETE FROM uploads WHERE collection = ? RETURNING code")
-        .bind(code)
-        .fetch_all(&state.pool)
-        .await?;
+    let files =
+        sqlx::query_scalar::<_, String>("DELETE FROM uploads WHERE collection = ? RETURNING code")
+            .bind(code)
+            .fetch_all(&state.pool)
+            .await?;
     remove_stored_files(state, &files).await;
     Ok(())
 }
@@ -2304,7 +2481,9 @@ fn delete_token<'a>(params: &'a DeleteQuery, headers: &'a HeaderMap) -> &'a str 
 }
 
 // Maps a delete attempt to (http status label, outcome label) for the access log
-fn delete_outcome_parts(outcome: &Result<DeleteOutcome, anyhow::Error>) -> (&'static str, &'static str) {
+fn delete_outcome_parts(
+    outcome: &Result<DeleteOutcome, anyhow::Error>,
+) -> (&'static str, &'static str) {
     match outcome {
         Ok(DeleteOutcome::Deleted(_)) => ("200", "deleted"),
         Ok(DeleteOutcome::NotFound) => ("404", "not_found"),
@@ -2321,12 +2500,21 @@ async fn delete_api(
     Query(params): Query<DeleteQuery>,
 ) -> Response {
     let outcome = perform_delete(&state, &code, delete_token(&params, &headers)).await;
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
         &state.config,
         "delete",
-        &[("ip", &client), ("status", status), ("code", &code), ("outcome", label)],
+        &[
+            ("ip", &client),
+            ("status", status),
+            ("code", &code),
+            ("outcome", label),
+        ],
     );
     match outcome {
         Ok(DeleteOutcome::Deleted(_)) => json_response(
@@ -2338,11 +2526,9 @@ async fn delete_api(
             "NOT_FOUND",
             "File not found or already deleted.",
         ),
-        Ok(DeleteOutcome::Forbidden) => json_error(
-            StatusCode::FORBIDDEN,
-            "FORBIDDEN",
-            "Invalid delete token.",
-        ),
+        Ok(DeleteOutcome::Forbidden) => {
+            json_error(StatusCode::FORBIDDEN, "FORBIDDEN", "Invalid delete token.")
+        }
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "SERVER_ERROR",
@@ -2364,37 +2550,35 @@ async fn delete_confirm_page(
                 StatusCode::NOT_FOUND,
                 "This file does not exist or was already deleted.",
                 &state.config,
-            )
+            );
         }
         Err(_) => {
             return html_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong while loading this file.",
                 &state.config,
-            )
+            );
         }
     };
     // Validate before rendering; the page never deletes on GET so link
     // prefetchers cannot remove files.
     if !delete_token_matches(&token, shared.delete_token()) {
-        return html_error(
-            StatusCode::FORBIDDEN,
-            "Invalid delete link.",
-            &state.config,
-        );
+        return html_error(StatusCode::FORBIDDEN, "Invalid delete link.", &state.config);
     }
     let page = match shared {
         Shared::File(record) => render_delete_page(&record, &state.config),
-        Shared::Collection(collection) => match fetch_collection_files(&state.pool, &collection.code).await {
-            Ok(files) => render_collection_delete_page(&collection, &files, &state.config),
-            Err(_) => {
-                return html_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Something went wrong while loading these files.",
-                    &state.config,
-                )
+        Shared::Collection(collection) => {
+            match fetch_collection_files(&state.pool, &collection.code).await {
+                Ok(files) => render_collection_delete_page(&collection, &files, &state.config),
+                Err(_) => {
+                    return html_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Something went wrong while loading these files.",
+                        &state.config,
+                    );
+                }
             }
-        },
+        }
     };
     Html(page).into_response()
 }
@@ -2407,24 +2591,29 @@ async fn delete_form_action(
     axum::Form(form): axum::Form<DeleteForm>,
 ) -> Response {
     let outcome = perform_delete(&state, &code, &form.token).await;
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     let (status, label) = delete_outcome_parts(&outcome);
     log_access(
         &state.config,
         "delete",
-        &[("ip", &client), ("status", status), ("code", &code), ("outcome", label)],
+        &[
+            ("ip", &client),
+            ("status", status),
+            ("code", &code),
+            ("outcome", label),
+        ],
     );
     match outcome {
-        Ok(DeleteOutcome::Deleted(Shared::File(_))) => html_error(
-            StatusCode::OK,
-            "File deleted.",
-            &state.config,
-        ),
-        Ok(DeleteOutcome::Deleted(Shared::Collection(_))) => html_error(
-            StatusCode::OK,
-            "All files deleted.",
-            &state.config,
-        ),
+        Ok(DeleteOutcome::Deleted(Shared::File(_))) => {
+            html_error(StatusCode::OK, "File deleted.", &state.config)
+        }
+        Ok(DeleteOutcome::Deleted(Shared::Collection(_))) => {
+            html_error(StatusCode::OK, "All files deleted.", &state.config)
+        }
         Ok(DeleteOutcome::NotFound) => html_error(
             StatusCode::NOT_FOUND,
             "This file does not exist or was already deleted.",
@@ -2481,23 +2670,39 @@ async fn admin_list_action(
     if !admin_enabled(&state.config) {
         return admin_not_found(&state);
     }
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     if let Some(wait) = throttled(&state.lookup_limiter, &client) {
-        log_access(&state.config, "admin", &[("ip", &client), ("status", "429")]);
+        log_access(
+            &state.config,
+            "admin",
+            &[("ip", &client), ("status", "429")],
+        );
         return rate_limited(
-            html_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests. Try again shortly.", &state.config),
+            html_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Try again shortly.",
+                &state.config,
+            ),
             wait,
         );
     }
     if !admin_token_valid(&state.config, &form.token) {
-        log_access(&state.config, "admin", &[("ip", &client), ("status", "403")]);
-        return html_error(
-            StatusCode::FORBIDDEN,
-            "Invalid admin token.",
+        log_access(
             &state.config,
+            "admin",
+            &[("ip", &client), ("status", "403")],
         );
+        return html_error(StatusCode::FORBIDDEN, "Invalid admin token.", &state.config);
     }
-    log_access(&state.config, "admin", &[("ip", &client), ("status", "200")]);
+    log_access(
+        &state.config,
+        "admin",
+        &[("ip", &client), ("status", "200")],
+    );
     admin_table_response(&state, &form.token).await
 }
 
@@ -2511,7 +2716,11 @@ async fn admin_delete_action(
     if !admin_enabled(&state.config) {
         return admin_not_found(&state);
     }
-    let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
     if let Some(wait) = throttled(&state.lookup_limiter, &client) {
         log_access(
             &state.config,
@@ -2519,7 +2728,11 @@ async fn admin_delete_action(
             &[("ip", &client), ("status", "429"), ("code", &code)],
         );
         return rate_limited(
-            html_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests. Try again shortly.", &state.config),
+            html_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Try again shortly.",
+                &state.config,
+            ),
             wait,
         );
     }
@@ -2529,11 +2742,7 @@ async fn admin_delete_action(
             "admin_delete",
             &[("ip", &client), ("status", "403"), ("code", &code)],
         );
-        return html_error(
-            StatusCode::FORBIDDEN,
-            "Invalid admin token.",
-            &state.config,
-        );
+        return html_error(StatusCode::FORBIDDEN, "Invalid admin token.", &state.config);
     }
 
     match fetch_upload(&state.pool, &code).await {
@@ -2550,7 +2759,12 @@ async fn admin_delete_action(
             log_access(
                 &state.config,
                 "admin_delete",
-                &[("ip", &client), ("status", "200"), ("code", &code), ("outcome", "deleted")],
+                &[
+                    ("ip", &client),
+                    ("status", "200"),
+                    ("code", &code),
+                    ("outcome", "deleted"),
+                ],
             );
             admin_table_response(&state, &form.token).await
         }
@@ -2616,7 +2830,9 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow
         original_filename: clean_filename(&row.try_get::<String, _>("original_filename")?),
         size_bytes: row.try_get::<i64, _>("size_bytes")? as u64,
         sha256_hex: row.try_get("sha256_hex")?,
-        crc32: row.try_get::<Option<i64>, _>("crc32")?.map(|crc| crc as u32),
+        crc32: row
+            .try_get::<Option<i64>, _>("crc32")?
+            .map(|crc| crc as u32),
         created_at: parse_datetime(&created_at)?,
         expires_at: parse_datetime(&expires_at)?,
         delete_token: row.try_get("delete_token")?,
@@ -2624,7 +2840,10 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow
     })
 }
 
-async fn fetch_upload(pool: &Pool<Sqlite>, code: &str) -> Result<Option<UploadRecord>, anyhow::Error> {
+async fn fetch_upload(
+    pool: &Pool<Sqlite>,
+    code: &str,
+) -> Result<Option<UploadRecord>, anyhow::Error> {
     // AssertSqlSafe: the only interpolated value is the UPLOAD_COLUMNS const,
     // not user input (sqlx 0.9 requires impl SqlSafeStr for query()).
     let row = sqlx::query(AssertSqlSafe(format!(
@@ -2645,10 +2864,12 @@ async fn fetch_collection(
     pool: &Pool<Sqlite>,
     code: &str,
 ) -> Result<Option<CollectionRecord>, anyhow::Error> {
-    let row = sqlx::query("SELECT code, created_at, expires_at, delete_token FROM collections WHERE code = ?")
-        .bind(code)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(
+        "SELECT code, created_at, expires_at, delete_token FROM collections WHERE code = ?",
+    )
+    .bind(code)
+    .fetch_optional(pool)
+    .await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -2661,7 +2882,10 @@ async fn fetch_collection(
 }
 
 // In the order they joined
-async fn fetch_collection_files(pool: &Pool<Sqlite>, code: &str) -> Result<Vec<UploadRecord>, anyhow::Error> {
+async fn fetch_collection_files(
+    pool: &Pool<Sqlite>,
+    code: &str,
+) -> Result<Vec<UploadRecord>, anyhow::Error> {
     let rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT {UPLOAD_COLUMNS} FROM uploads WHERE collection = ? ORDER BY created_at, code"
     )))
@@ -2763,10 +2987,11 @@ async fn sweep(state: &AppState) {
 async fn sweep_expired_uploads(state: &AppState) -> Result<usize, anyhow::Error> {
     // Records first: orphaned files on disk are less harmful than dangling
     // records pointing to missing files, and sweep_orphans takes the former.
-    let codes = sqlx::query_scalar::<_, String>("DELETE FROM uploads WHERE expires_at <= ? RETURNING code")
-        .bind(Utc::now().to_rfc3339())
-        .fetch_all(&state.pool)
-        .await?;
+    let codes =
+        sqlx::query_scalar::<_, String>("DELETE FROM uploads WHERE expires_at <= ? RETURNING code")
+            .bind(Utc::now().to_rfc3339())
+            .fetch_all(&state.pool)
+            .await?;
     remove_stored_files(state, &codes).await;
     Ok(codes.len())
 }
@@ -2810,7 +3035,12 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn upload_error(mode: UploadResponseMode, status: StatusCode, code: &str, message: &str) -> Response {
+fn upload_error(
+    mode: UploadResponseMode,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+) -> Response {
     match mode {
         UploadResponseMode::Json => json_error(status, code, message),
         UploadResponseMode::Plain => plain_error(status, message),
@@ -2885,7 +3115,8 @@ fn accept_rank(headers: &HeaderMap, kind: &str, subtype: &str) -> (f32, u8) {
     for range in ranges {
         let range = range.to_ascii_lowercase();
         let mut params = range.split(';');
-        let Some((range_kind, range_subtype)) = params.next().and_then(|media| media.trim().split_once('/'))
+        let Some((range_kind, range_subtype)) =
+            params.next().and_then(|media| media.trim().split_once('/'))
         else {
             continue;
         };
@@ -2949,9 +3180,9 @@ fn clamp_expiry(duration: Duration, config: &AppConfig) -> (Duration, Option<Str
 
 fn duration_short(duration: Duration) -> String {
     let secs = duration.as_secs();
-    if secs % 86_400 == 0 {
+    if secs.is_multiple_of(86_400) {
         format!("{}d", secs / 86_400)
-    } else if secs % 3_600 == 0 {
+    } else if secs.is_multiple_of(3_600) {
         format!("{}h", secs / 3_600)
     } else {
         format!("{}m", secs / 60)
@@ -2959,8 +3190,16 @@ fn duration_short(duration: Duration) -> String {
 }
 
 // Path segments with routing meaning must never be handed out as share codes
-const RESERVED_CODES: &[&str] =
-    &["raw", "static", "healthz", "delete", "admin", "share", "zip", "collections"];
+const RESERVED_CODES: &[&str] = &[
+    "raw",
+    "static",
+    "healthz",
+    "delete",
+    "admin",
+    "share",
+    "zip",
+    "collections",
+];
 
 fn is_reserved_code(code: &str) -> bool {
     RESERVED_CODES.contains(&code)
@@ -3422,7 +3661,11 @@ fn render_delete_page(record: &UploadRecord, config: &AppConfig) -> String {
     .render_page()
 }
 
-fn render_collection_delete_page(collection: &CollectionRecord, files: &[UploadRecord], config: &AppConfig) -> String {
+fn render_collection_delete_page(
+    collection: &CollectionRecord,
+    files: &[UploadRecord],
+    config: &AppConfig,
+) -> String {
     DeleteTemplate {
         chrome: PageChrome::new(config),
         heading: files_label(files.len()),
@@ -3469,11 +3712,14 @@ fn render_download_page(
     config: &AppConfig,
 ) -> String {
     let encoded = urlencoding::encode(&record.original_filename);
-    let media = kind.and_then(|kind| kind.inline.as_ref()).map(|inline| MediaPreview {
-        kind: inline.preview,
-        url: format!("/raw/{}/{}?inline=1", record.code, encoded),
-        too_big: inline.preview == Preview::Image && record.size_bytes > MAX_IMAGE_PREVIEW_BYTES,
-    });
+    let media = kind
+        .and_then(|kind| kind.inline.as_ref())
+        .map(|inline| MediaPreview {
+            kind: inline.preview,
+            url: format!("/raw/{}/{}?inline=1", record.code, encoded),
+            too_big: inline.preview == Preview::Image
+                && record.size_bytes > MAX_IMAGE_PREVIEW_BYTES,
+        });
     DownloadTemplate {
         chrome: PageChrome::new(config),
         filename: record.original_filename.clone(),
@@ -3554,7 +3800,8 @@ fn tile_kind(name: &str, kind: Option<&'static FileKind>) -> String {
     }
     match name.rsplit_once('.') {
         Some((stem, extension))
-            if !stem.is_empty() && (1..=5).contains(&extension.len())
+            if !stem.is_empty()
+                && (1..=5).contains(&extension.len())
                 && extension.chars().all(|ch| ch.is_ascii_alphanumeric()) =>
         {
             format!("{} file", extension.to_ascii_uppercase())
@@ -3573,14 +3820,16 @@ mod limit_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{HeaderMap, HeaderValue};
     use axum::http::Request;
+    use axum::http::{HeaderMap, HeaderValue};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
     pub(super) async fn test_state(tmp: &std::path::Path) -> AppState {
         let data_dir = tmp.join("data");
-        tokio::fs::create_dir_all(data_dir.join("files")).await.unwrap();
+        tokio::fs::create_dir_all(data_dir.join("files"))
+            .await
+            .unwrap();
         let db_path = data_dir.join("uploads.db");
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
@@ -3681,7 +3930,10 @@ mod tests {
     fn random_code_charset_and_length() {
         let code = random_code(6);
         assert_eq!(code.len(), 6);
-        assert!(code.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()));
+        assert!(
+            code.chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        );
         assert!(!code.contains('o'));
         assert!(!code.contains('0'));
     }
@@ -3726,7 +3978,11 @@ mod tests {
         .unwrap();
 
         let response = test_app(state)
-            .oneshot(Request::get("/raw/ab3/old.txt").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/raw/ab3/old.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3744,7 +4000,10 @@ mod tests {
             output: None,
             collection: None,
         };
-        assert_eq!(upload_response_mode(&headers, &params), UploadResponseMode::Json);
+        assert_eq!(
+            upload_response_mode(&headers, &params),
+            UploadResponseMode::Json
+        );
     }
 
     #[test]
@@ -3758,7 +4017,10 @@ mod tests {
             output: None,
             collection: None,
         };
-        assert_eq!(upload_response_mode(&headers, &params), UploadResponseMode::Plain);
+        assert_eq!(
+            upload_response_mode(&headers, &params),
+            UploadResponseMode::Plain
+        );
     }
 
     #[test]
@@ -3775,7 +4037,10 @@ mod tests {
             output: None,
             collection: None,
         };
-        assert_eq!(upload_response_mode(&headers, &params), UploadResponseMode::Json);
+        assert_eq!(
+            upload_response_mode(&headers, &params),
+            UploadResponseMode::Json
+        );
     }
 
     #[test]
@@ -3789,7 +4054,10 @@ mod tests {
             output: Some(" plain ".to_string()),
             collection: None,
         };
-        assert_eq!(upload_response_mode(&headers, &params), UploadResponseMode::Plain);
+        assert_eq!(
+            upload_response_mode(&headers, &params),
+            UploadResponseMode::Plain
+        );
     }
 
     #[test]
@@ -3803,7 +4071,10 @@ mod tests {
             output: None,
             collection: None,
         };
-        assert_eq!(upload_response_mode(&headers, &params), UploadResponseMode::Json);
+        assert_eq!(
+            upload_response_mode(&headers, &params),
+            UploadResponseMode::Json
+        );
     }
 
     #[test]
@@ -3908,7 +4179,11 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         let lines: Vec<&str> = text.trim_end().split('\n').collect();
-        assert_eq!(lines.len(), 3, "expected URL, sha256, and delete lines, got: {text:?}");
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected URL, sha256, and delete lines, got: {text:?}"
+        );
         assert!(
             lines[0].starts_with("http") && !lines[0].contains("plain.txt"),
             "page URL line should be the bare /<code> form, got {:?}",
@@ -3959,9 +4234,18 @@ mod tests {
             html.contains("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"),
             "download page should display the sha256 hex"
         );
-        assert!(html.contains("SHA-256"), "download page should label the hash row");
-        assert!(html.contains(">Page<"), "download page should label the page URL row");
-        assert!(html.contains(">Raw<"), "download page should label the raw URL row");
+        assert!(
+            html.contains("SHA-256"),
+            "download page should label the hash row"
+        );
+        assert!(
+            html.contains(">Page<"),
+            "download page should label the page URL row"
+        );
+        assert!(
+            html.contains(">Raw<"),
+            "download page should label the raw URL row"
+        );
     }
 
     #[test]
@@ -4008,16 +4292,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = test_state(tmp.path()).await;
         let html = download_page_html(&state, "note.txt", b"hello inline world".to_vec()).await;
-        assert!(html.contains("content-block"), "text upload should get a content block");
-        assert!(html.contains("hello inline world"), "the text should be shown inline");
-        assert!(html.contains("data-copy-from=\"#file-contents\""), "copy control present");
+        assert!(
+            html.contains("content-block"),
+            "text upload should get a content block"
+        );
+        assert!(
+            html.contains("hello inline world"),
+            "the text should be shown inline"
+        );
+        assert!(
+            html.contains("data-copy-from=\"#file-contents\""),
+            "copy control present"
+        );
     }
 
     #[tokio::test]
     async fn download_page_escapes_inline_text() {
         let tmp = tempfile::tempdir().unwrap();
         let state = test_state(tmp.path()).await;
-        let html = download_page_html(&state, "xss.txt", b"<script>alert(1)</script>".to_vec()).await;
+        let html =
+            download_page_html(&state, "xss.txt", b"<script>alert(1)</script>".to_vec()).await;
         // Assert the security property, not one particular entity spelling:
         // the escaper emits numeric entities (&#60;) rather than named ones.
         // Scoped to the injected payload, since the page has its own <script>
@@ -4026,7 +4320,10 @@ mod tests {
             !html.contains("<script>alert(1)</script>"),
             "raw payload must never appear"
         );
-        assert!(html.contains("alert(1)"), "the text itself should still be shown");
+        assert!(
+            html.contains("alert(1)"),
+            "the text itself should still be shown"
+        );
         assert!(html.contains("content-block"), "rendered inline as text");
     }
 
@@ -4035,7 +4332,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = test_state(tmp.path()).await;
         let html = download_page_html(&state, "blob.bin", vec![0x00, 0x01, 0x02, 0xff]).await;
-        assert!(!html.contains("content-block"), "binary upload must not render inline");
+        assert!(
+            !html.contains("content-block"),
+            "binary upload must not render inline"
+        );
     }
 
     #[tokio::test]
@@ -4046,7 +4346,10 @@ mod tests {
         state.config.max_file_size = INLINE_TEXT_LIMIT + 1024;
         let big = vec![b'a'; (INLINE_TEXT_LIMIT + 1) as usize];
         let html = download_page_html(&state, "big.txt", big).await;
-        assert!(!html.contains("content-block"), "text over the cap must not render inline");
+        assert!(
+            !html.contains("content-block"),
+            "text over the cap must not render inline"
+        );
     }
 
     fn sample_record(name: &str, size_bytes: u64) -> UploadRecord {
@@ -4083,14 +4386,22 @@ mod tests {
             .split_once(r#"data-lang=""#)
             .map(|(_, rest)| rest.split('"').next().unwrap());
         assert_eq!(html.contains("/static/highlight.js?v="), language.is_some());
-        assert!(!html.contains("prism.js"), "the page never runs Prism itself");
-        assert_eq!(html.matches("data-lang").count(), usize::from(language.is_some()));
+        assert!(
+            !html.contains("prism.js"),
+            "the page never runs Prism itself"
+        );
+        assert_eq!(
+            html.matches("data-lang").count(),
+            usize::from(language.is_some())
+        );
         language
     }
 
     // The raw markup inside #file-contents.
     fn preview_markup(html: &str) -> &str {
-        let pre = &html[html.find(r#"<pre id="file-contents""#).expect("a text preview")..];
+        let pre = &html[html
+            .find(r#"<pre id="file-contents""#)
+            .expect("a text preview")..];
         &pre[pre.find('>').unwrap() + 1..pre.find("</pre>").unwrap()]
     }
 
@@ -4123,9 +4434,15 @@ mod tests {
     // as LF, span tags dropped, entities decoded, and the one newline the
     // parser drops straight after <pre>.
     fn preview_text(html: &str) -> String {
-        let markup = preview_markup(html).replace("\r\n", "\n").replace('\r', "\n");
+        let markup = preview_markup(html)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         let markup = markup.strip_prefix('\n').unwrap_or(&markup);
-        decode_entities(&markup.replace(r#"<span class="ln">"#, "").replace("</span>", ""))
+        decode_entities(
+            &markup
+                .replace(r#"<span class="ln">"#, "")
+                .replace("</span>", ""),
+        )
     }
 
     #[test]
@@ -4144,10 +4461,18 @@ mod tests {
         ];
         for (text, expected) in cases {
             let preview = TextPreview::new(text, "t.txt");
-            assert_eq!(preview.line_count, expected.len(), "line count of {text:.20?}");
+            assert_eq!(
+                preview.line_count,
+                expected.len(),
+                "line count of {text:.20?}"
+            );
             let lines = preview.lines.expect("short text is numbered");
             assert_eq!(lines, expected, "split of {text:.20?}");
-            assert_eq!(lines.concat(), text, "the lines must concatenate back to the upload");
+            assert_eq!(
+                lines.concat(),
+                text,
+                "the lines must concatenate back to the upload"
+            );
         }
     }
 
@@ -4180,7 +4505,10 @@ mod tests {
     fn carriage_returns_survive_with_the_line_count_unchanged() {
         let crlf = "one\r\ntwo\r\n\r\nfour\r\n";
         let html = text_page(crlf);
-        assert!(!preview_markup(&html).contains('\r'), "a raw CR would be read as LF");
+        assert!(
+            !preview_markup(&html).contains('\r'),
+            "a raw CR would be read as LF"
+        );
         assert_eq!(preview_text(&html), crlf);
         assert_eq!(html.matches(r#"<span class="ln">"#).count(), 4);
         assert!(html.contains(">4 lines<"));
@@ -4188,11 +4516,17 @@ mod tests {
         let lone_cr = "classic\rmac\rtext";
         let html = text_page(lone_cr);
         assert_eq!(preview_text(&html), lone_cr);
-        assert!(html.contains(">1 line<"), "only LF starts a line, as before");
+        assert!(
+            html.contains(">1 line<"),
+            "only LF starts a line, as before"
+        );
 
         let over_cap = "z\r\n".repeat(MAX_NUMBERED_LINES + 1);
         let html = text_page(&over_cap);
-        assert!(!html.contains(r#"class="ln""#), "past the cap, one plain block");
+        assert!(
+            !html.contains(r#"class="ln""#),
+            "past the cap, one plain block"
+        );
         assert!(!preview_markup(&html).contains('\r'));
         assert_eq!(preview_text(&html), over_cap);
         assert!(html.contains(&format!(">{} lines<", MAX_NUMBERED_LINES + 1)));
@@ -4210,12 +4544,25 @@ mod tests {
             !span.contains(['<', '>', '"', '\'']),
             "markup characters must be escaped in the span: {span}"
         );
-        assert_eq!(decode_entities(span), line, "&amp; must not decode to a bare &");
+        assert_eq!(
+            decode_entities(span),
+            line,
+            "&amp; must not decode to a bare &"
+        );
     }
 
     #[test]
     fn gutter_widens_with_the_last_line_number() {
-        let cases = [(1, 1), (9, 1), (10, 2), (99, 2), (100, 3), (999, 3), (1_000, 4), (MAX_NUMBERED_LINES, 4)];
+        let cases = [
+            (1, 1),
+            (9, 1),
+            (10, 2),
+            (99, 2),
+            (100, 3),
+            (999, 3),
+            (1_000, 4),
+            (MAX_NUMBERED_LINES, 4),
+        ];
         for (count, digits) in cases {
             let html = text_page(&"x\n".repeat(count));
             assert!(
@@ -4229,32 +4576,61 @@ mod tests {
     fn preview_numbers_lines_up_to_the_cap_and_no_further() {
         let at_cap = "x\n".repeat(MAX_NUMBERED_LINES);
         let html = text_page(&at_cap);
-        assert_eq!(html.matches(r#"<span class="ln">"#).count(), MAX_NUMBERED_LINES);
+        assert_eq!(
+            html.matches(r#"<span class="ln">"#).count(),
+            MAX_NUMBERED_LINES
+        );
         assert_eq!(preview_text(&html), at_cap);
 
         let over = format!("\n{}", "x\n".repeat(MAX_NUMBERED_LINES));
         let html = text_page(&over);
         assert!(html.contains(">5001 lines<"), "the count is still exact");
-        assert!(!html.contains(r#"class="ln""#), "no per-line spans past the cap");
+        assert!(
+            !html.contains(r#"class="ln""#),
+            "no per-line spans past the cap"
+        );
         assert!(!html.contains("data-digits"), "and no gutter");
-        assert_eq!(preview_text(&html), over, "the text is complete, leading blank line included");
+        assert_eq!(
+            preview_text(&html),
+            over,
+            "the text is complete, leading blank line included"
+        );
     }
 
     #[test]
     fn download_page_states_the_line_count() {
-        for (text, label) in [("", "0 lines"), ("single", "1 line"), ("one\n\nthree\n", "3 lines")] {
+        for (text, label) in [
+            ("", "0 lines"),
+            ("single", "1 line"),
+            ("one\n\nthree\n", "3 lines"),
+        ] {
             let html = text_page(text);
-            assert!(html.contains(&format!(">{label}<")), "{text:?} reads {label}");
-            assert!(html.contains(&format!(">Show all {label}<")), "and Show all says so");
+            assert!(
+                html.contains(&format!(">{label}<")),
+                "{text:?} reads {label}"
+            );
+            assert!(
+                html.contains(&format!(">Show all {label}<")),
+                "and Show all says so"
+            );
         }
     }
 
     #[test]
     fn preview_names_a_grammar_only_for_a_known_language() {
         let code = "fn main() {}\n";
-        assert_eq!(page_grammar(&named_text_page("main.rs", code)), Some("rust"));
-        assert_eq!(page_grammar(&named_text_page("app.py", code)), Some("python"));
-        assert_eq!(page_grammar(&named_text_page("Dockerfile", "FROM alpine\n")), Some("docker"));
+        assert_eq!(
+            page_grammar(&named_text_page("main.rs", code)),
+            Some("rust")
+        );
+        assert_eq!(
+            page_grammar(&named_text_page("app.py", code)),
+            Some("python")
+        );
+        assert_eq!(
+            page_grammar(&named_text_page("Dockerfile", "FROM alpine\n")),
+            Some("docker")
+        );
         assert_eq!(page_grammar(&named_text_page("notes.txt", code)), None);
         assert_eq!(page_grammar(&named_text_page("README", code)), None);
         assert_eq!(page_grammar(&named_text_page("data.csv", "a,b\n")), None);
@@ -4263,16 +4639,29 @@ mod tests {
     #[test]
     fn preview_names_no_grammar_past_the_highlight_caps() {
         let at_byte_cap = format!("{}\n", "x".repeat(highlight::MAX_BYTES - 1));
-        assert_eq!(page_grammar(&named_text_page("big.rs", &at_byte_cap)), Some("rust"));
+        assert_eq!(
+            page_grammar(&named_text_page("big.rs", &at_byte_cap)),
+            Some("rust")
+        );
         let over_byte_cap = format!("{at_byte_cap}x");
         let html = named_text_page("big.rs", &over_byte_cap);
         assert_eq!(page_grammar(&html), None);
-        assert_eq!(preview_text(&html), over_byte_cap, "still previewed, just not coloured");
+        assert_eq!(
+            preview_text(&html),
+            over_byte_cap,
+            "still previewed, just not coloured"
+        );
 
         let at_line_cap = "x\n".repeat(MAX_NUMBERED_LINES);
-        assert_eq!(page_grammar(&named_text_page("long.rs", &at_line_cap)), Some("rust"));
+        assert_eq!(
+            page_grammar(&named_text_page("long.rs", &at_line_cap)),
+            Some("rust")
+        );
         let over_line_cap = "x\n".repeat(MAX_NUMBERED_LINES + 1);
-        assert_eq!(page_grammar(&named_text_page("long.rs", &over_line_cap)), None);
+        assert_eq!(
+            page_grammar(&named_text_page("long.rs", &over_line_cap)),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4280,7 +4669,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = test_state(tmp.path()).await;
         let code = download_page_html(&state, "main.rs", b"fn main() {}\n".to_vec()).await;
-        assert_eq!(page_grammar(&code), Some("rust"), "through the real handler");
+        assert_eq!(
+            page_grammar(&code),
+            Some("rust"),
+            "through the real handler"
+        );
 
         let binary = download_page_html(&state, "blob.rs", vec![0x00, 0x01, 0x02, 0xff]).await;
         assert_eq!(page_grammar(&binary), None);
@@ -4300,19 +4693,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = test_state(tmp.path()).await;
         let text = download_page_html(&state, "note.txt", b"hello".to_vec()).await;
-        assert!(text.contains(r#"<details class="share">"#), "closed under a text preview");
+        assert!(
+            text.contains(r#"<details class="share">"#),
+            "closed under a text preview"
+        );
         let copy_preview = r##"data-copy-from="#file-contents""##;
         assert!(text.contains(copy_preview));
 
         let binary = download_page_html(&state, "blob.bin", vec![0x00, 0x01]).await;
-        assert!(binary.contains(r#"<details class="share" open>"#), "open with no preview");
-        assert!(!binary.contains(copy_preview), "nothing to copy from a binary file");
+        assert!(
+            binary.contains(r#"<details class="share" open>"#),
+            "open with no preview"
+        );
+        assert!(
+            !binary.contains(copy_preview),
+            "nothing to copy from a binary file"
+        );
 
         state.config.max_file_size = INLINE_TEXT_LIMIT + 1024;
         let big = vec![b'a'; (INLINE_TEXT_LIMIT + 1) as usize];
         let big = download_page_html(&state, "big.txt", big).await;
         assert!(!big.contains("content-block"), "too big to preview");
-        assert!(big.contains(r#"<details class="share" open>"#), "so the share section is open");
+        assert!(
+            big.contains(r#"<details class="share" open>"#),
+            "so the share section is open"
+        );
         assert!(!big.contains(copy_preview));
     }
 
@@ -4321,28 +4726,56 @@ mod tests {
         let config = test_config(PathBuf::from("./data"));
         let kind_of = |name: &str| {
             let samples = media::tests::inline_samples();
-            let (_, bytes, _) = samples.into_iter().find(|(sample, ..)| *sample == name).unwrap();
+            let (_, bytes, _) = samples
+                .into_iter()
+                .find(|(sample, ..)| *sample == name)
+                .unwrap();
             media::sniff(bytes)
         };
         let page = |name: &str, size: u64, kind| {
-            render_download_page(&sample_record(name, size), "https://example.com", None, kind, &config)
+            render_download_page(
+                &sample_record(name, size),
+                "https://example.com",
+                None,
+                kind,
+                &config,
+            )
         };
         let open = r#"<a class="btn btn-secondary" href="/raw/abc/scan.pdf?inline=1" target="_blank" rel="noopener">Open in browser</a>"#;
         let note = "<p>Not previewed: images over 25 MB open in a new tab.</p>";
-        for (size, previewed) in [(MAX_IMAGE_PREVIEW_BYTES, true), (MAX_IMAGE_PREVIEW_BYTES + 1, false)] {
+        for (size, previewed) in [
+            (MAX_IMAGE_PREVIEW_BYTES, true),
+            (MAX_IMAGE_PREVIEW_BYTES + 1, false),
+        ] {
             let html = page("scan.pdf", size, kind_of("pixel.png"));
-            assert_eq!(html.contains(r#"<img src="/raw/abc/scan.pdf?inline=1""#), previewed, "{size} bytes");
+            assert_eq!(
+                html.contains(r#"<img src="/raw/abc/scan.pdf?inline=1""#),
+                previewed,
+                "{size} bytes"
+            );
             assert_eq!(html.contains(open), !previewed, "{size} bytes");
             assert_eq!(html.contains(note), !previewed, "{size} bytes");
-            assert!(html.contains(r#"<span class="meta-fact">PNG image</span>"#), "{size} bytes");
-            assert!(html.contains("name says .pdf, but it is a PNG image."), "{size} bytes");
-            assert!(html.contains(r#"<details class="share">"#), "{size} bytes: folded either way");
+            assert!(
+                html.contains(r#"<span class="meta-fact">PNG image</span>"#),
+                "{size} bytes"
+            );
+            assert!(
+                html.contains("name says .pdf, but it is a PNG image."),
+                "{size} bytes"
+            );
+            assert!(
+                html.contains(r#"<details class="share">"#),
+                "{size} bytes: folded either way"
+            );
         }
         // Players fetch only metadata, so no size is too big for them
         for name in ["clip.mp4", "song.mp3"] {
             let html = page(name, MAX_IMAGE_PREVIEW_BYTES * 8, kind_of(name));
             assert!(html.contains(r#"controls preload="metadata""#), "{name}");
-            assert!(!html.contains("Open in browser") && !html.contains("Not previewed"), "{name}");
+            assert!(
+                !html.contains("Open in browser") && !html.contains("Not previewed"),
+                "{name}"
+            );
         }
     }
 
@@ -4368,7 +4801,9 @@ mod tests {
     }
 
     pub(super) fn stored_file_count(state: &AppState) -> usize {
-        std::fs::read_dir(state.config.data_dir.join("files")).unwrap().count()
+        std::fs::read_dir(state.config.data_dir.join("files"))
+            .unwrap()
+            .count()
     }
 
     #[tokio::test]
@@ -4395,8 +4830,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(download_resp.headers().get(header::CONTENT_LENGTH).unwrap(), "12");
-        let body = download_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            download_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "12"
+        );
+        let body = download_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
         assert_eq!(body.as_ref(), b"piped upload");
     }
 
@@ -4413,7 +4856,11 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(data["error"]["code"], "FILE_EMPTY");
-        assert_eq!(stored_file_count(&state), 0, "the empty file must be removed");
+        assert_eq!(
+            stored_file_count(&state),
+            0,
+            "the empty file must be removed"
+        );
     }
 
     #[tokio::test]
@@ -4468,7 +4915,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(stored_file_count(&state), 0, "the partial file must be removed");
+        assert_eq!(
+            stored_file_count(&state),
+            0,
+            "the partial file must be removed"
+        );
     }
 
     #[tokio::test]
@@ -4497,7 +4948,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(download_resp.status(), StatusCode::OK);
-        let body = download_resp.into_body().collect().await.unwrap().to_bytes();
+        let body = download_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
         assert_eq!(body.as_ref(), content.as_bytes());
     }
 
@@ -4516,7 +4972,11 @@ mod tests {
             .unwrap();
 
         let response = test_app(state.clone())
-            .oneshot(Request::get(format!("/raw/{code}/victim.txt")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("/raw/{code}/victim.txt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -4525,14 +4985,24 @@ mod tests {
 
         // The download page reads the same file to show its text inline
         let response = test_app(state.clone())
-            .oneshot(Request::get(format!("/{code}/victim.txt")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("/{code}/victim.txt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&bytes).contains(r#"<span class="ln">delete me</span></pre>"#));
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(r#"<span class="ln">delete me</span></pre>"#)
+        );
 
         let response = test_app(state.clone())
-            .oneshot(Request::delete(format!("/{code}?token={token}")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::delete(format!("/{code}?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -4571,11 +5041,20 @@ mod tests {
             download_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
             &content.len().to_string()
         );
-        let body = download_resp.into_body().collect().await.unwrap().to_bytes();
+        let body = download_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
         assert_eq!(body.as_ref(), content.as_bytes());
     }
 
-    pub(super) fn raw_request(code: &str, method: Method, headers: &[(header::HeaderName, &str)]) -> Request<Body> {
+    pub(super) fn raw_request(
+        code: &str,
+        method: Method,
+        headers: &[(header::HeaderName, &str)],
+    ) -> Request<Body> {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/raw/{code}/victim.txt"));
@@ -4594,7 +5073,11 @@ mod tests {
         let (code, _) = upload_for_delete(&state).await; // "delete me"
 
         let response = test_app(state)
-            .oneshot(raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]))
+            .oneshot(raw_request(
+                &code,
+                Method::GET,
+                &[(header::RANGE, "bytes=7-")],
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
@@ -4605,7 +5088,12 @@ mod tests {
         // A partial response keeps the full download's headers
         assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=0");
-        assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment;"));
+        assert!(
+            headers[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment;")
+        );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), b"me");
     }
@@ -4632,14 +5120,21 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{validator}");
+            assert_eq!(
+                response.status(),
+                StatusCode::PARTIAL_CONTENT,
+                "{validator}"
+            );
         }
 
         let response = test_app(state)
             .oneshot(raw_request(
                 &code,
                 Method::GET,
-                &[(header::RANGE, "bytes=7-"), (header::IF_RANGE, "\"another-file\"")],
+                &[
+                    (header::RANGE, "bytes=7-"),
+                    (header::IF_RANGE, "\"another-file\""),
+                ],
             ))
             .await
             .unwrap();
@@ -4681,7 +5176,11 @@ mod tests {
             .unwrap();
 
         let response = test_app(state)
-            .oneshot(raw_request(&code, Method::GET, &[(header::RANGE, "bytes=7-")]))
+            .oneshot(raw_request(
+                &code,
+                Method::GET,
+                &[(header::RANGE, "bytes=7-")],
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::GONE);
@@ -4731,12 +5230,22 @@ mod tests {
         for ch in dropped {
             assert_eq!(clean_filename(&format!("a{ch}b.txt")), "ab.txt", "{ch:?}");
         }
-        assert_eq!(clean_filename(&String::from_iter(dropped)), "file", "only control characters");
+        assert_eq!(
+            clean_filename(&String::from_iter(dropped)),
+            "file",
+            "only control characters"
+        );
         assert_eq!(clean_filename(""), "file");
         assert_eq!(clean_filename(" \u{202E} "), "file");
         assert_eq!(clean_filename("\t report.pdf \n"), "report.pdf");
         // Joiners and non-Latin scripts are part of real names
-        for kept in ["résumé final (2).pdf", "東京.png", "family 👨\u{200D}👩\u{200D}👧.jpg", "می\u{200C}خواهم.txt", "ملف.pdf"] {
+        for kept in [
+            "résumé final (2).pdf",
+            "東京.png",
+            "family 👨\u{200D}👩\u{200D}👧.jpg",
+            "می\u{200C}خواهم.txt",
+            "ملف.pdf",
+        ] {
             assert_eq!(clean_filename(kept), kept);
         }
     }
@@ -4852,8 +5361,8 @@ mod tests {
 
     fn put_request(token: Option<&str>) -> Request<Body> {
         let body = "hello";
-        let mut builder = Request::put("/?name=auth.txt")
-            .header("content-length", body.len().to_string());
+        let mut builder =
+            Request::put("/?name=auth.txt").header("content-length", body.len().to_string());
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -5024,7 +5533,11 @@ mod tests {
         assert!(!file_path.exists(), "file should be gone after delete");
 
         let response = test_app(state)
-            .oneshot(Request::get(format!("/{code}")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("/{code}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -5192,7 +5705,11 @@ mod tests {
         assert!(html.contains("File deleted."));
 
         let response = test_app(state)
-            .oneshot(Request::get(format!("/{code}")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("/{code}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -5269,7 +5786,10 @@ mod tests {
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(html.contains(r#"type="password""#));
         assert!(html.contains(r#"action="/admin""#));
-        assert!(!html.contains("s3cret"), "token must never be rendered unprompted");
+        assert!(
+            !html.contains("s3cret"),
+            "token must never be rendered unprompted"
+        );
     }
 
     #[tokio::test]
@@ -5414,11 +5934,7 @@ mod tests {
             .filter_map(|rest| rest.split('"').next())
             .filter_map(|url| url.split("?v=").nth(1))
             .collect();
-        assert_eq!(
-            versions.len(),
-            1,
-            "asset URLs drifted apart: {versions:?}"
-        );
+        assert_eq!(versions.len(), 1, "asset URLs drifted apart: {versions:?}");
         let version = versions.into_iter().next().unwrap();
         assert_eq!(version, asset_version());
         assert!(!version.is_empty(), "assets must carry a version");
@@ -5427,11 +5943,20 @@ mod tests {
     async fn get_from(app: &Router, uri: &str) -> (StatusCode, HeaderMap, axum::body::Bytes) {
         let response = app
             .clone()
-            .oneshot(Request::get(uri).header(header::ACCEPT, "text/html").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(uri)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let (parts, body) = response.into_parts();
-        (parts.status, parts.headers, body.collect().await.unwrap().to_bytes())
+        (
+            parts.status,
+            parts.headers,
+            body.collect().await.unwrap().to_bytes(),
+        )
     }
 
     // Width and height from a PNG's IHDR chunk
@@ -5469,7 +5994,10 @@ mod tests {
         assert_eq!(share["action"], "/share");
         assert_eq!(share["method"], "POST");
         assert_eq!(share["enctype"], "multipart/form-data");
-        assert_eq!(share["params"]["files"], json!([{ "name": "files", "accept": ["*/*"] }]));
+        assert_eq!(
+            share["params"]["files"],
+            json!([{ "name": "files", "accept": ["*/*"] }])
+        );
         for field in ["title", "text", "url"] {
             assert_eq!(share["params"][field], field);
         }
@@ -5479,13 +6007,20 @@ mod tests {
         let mut icons = HashSet::new();
         for icon in manifest["icons"].as_array().unwrap() {
             let src = icon["src"].as_str().unwrap();
-            assert!(src.ends_with(&format!("?v={}", asset_version())), "{src} is unversioned");
+            assert!(
+                src.ends_with(&format!("?v={}", asset_version())),
+                "{src} is unversioned"
+            );
             let (status, headers, png) = get_from(&app, src).await;
             assert_eq!(status, StatusCode::OK, "{src}");
             assert_eq!(headers[header::CONTENT_TYPE], "image/png", "{src}");
             assert_eq!(icon["type"], "image/png", "{src}");
             assert_eq!(icon["sizes"], png_size(&png), "{src}");
-            icons.insert(format!("{} {}", icon["sizes"].as_str().unwrap(), icon["purpose"].as_str().unwrap()));
+            icons.insert(format!(
+                "{} {}",
+                icon["sizes"].as_str().unwrap(),
+                icon["purpose"].as_str().unwrap()
+            ));
         }
         for wanted in ["192x192 any", "512x512 any", "512x512 maskable"] {
             assert!(icons.contains(wanted), "no {wanted} icon in {icons:?}");
@@ -5513,7 +6048,10 @@ mod tests {
                 html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">"#),
                 "{uri} does not link the manifest"
             );
-            let touch_icon = format!(r#"<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v={}">"#, asset_version());
+            let touch_icon = format!(
+                r#"<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v={}">"#,
+                asset_version()
+            );
             assert!(html.contains(&touch_icon), "{uri} has no apple-touch-icon");
         }
         let (status, headers, png) = get_from(&app, "/static/apple-touch-icon.png").await;
@@ -5531,11 +6069,18 @@ mod tests {
 
         let (status, headers, body) = get_from(&app, "/sw.js").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
         assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
         assert_eq!(body, std::fs::read("src/sw.js").unwrap());
         let (status, _, _) = get_from(&app, "/static/sw.js").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "one copy of the worker, at the root");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "one copy of the worker, at the root"
+        );
     }
 
     #[tokio::test]
@@ -5558,7 +6103,11 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/?shared=unavailable");
-        assert_eq!(std::fs::read_dir(files_dir).unwrap().count(), 0, "a share must never upload by itself");
+        assert_eq!(
+            std::fs::read_dir(files_dir).unwrap().count(),
+            0,
+            "a share must never upload by itself"
+        );
     }
 
     // Over a real connection, as a browser sends it: a body 64 times the
@@ -5604,11 +6153,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_share_body_that_stops_arriving_is_given_up_on() {
-        let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"part")) })
-            .chain(futures_util::stream::pending());
-        tokio::time::timeout(Duration::from_secs(5), discard_body(Body::from_stream(stalled), u64::MAX, Duration::from_millis(50)))
-            .await
-            .expect("gives up once the sender goes quiet");
+        let stalled = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"part"))
+        })
+        .chain(futures_util::stream::pending());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            discard_body(
+                Body::from_stream(stalled),
+                u64::MAX,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("gives up once the sender goes quiet");
     }
 
     #[tokio::test]
@@ -5643,7 +6201,11 @@ mod tests {
         for name in ["manifest.webmanifest", "sw.js", "share", "collections"] {
             let response = app
                 .clone()
-                .oneshot(Request::put(format!("/{name}")).body(Body::from("hello")).unwrap())
+                .oneshot(
+                    Request::put(format!("/{name}"))
+                        .body(Body::from("hello"))
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::CREATED, "PUT /{name}");
@@ -5758,7 +6320,8 @@ mod tests {
         // route and renders the 404 page.
         assert!(html.contains(r#"rel="icon""#), "needs a favicon");
         assert!(
-            html.contains("prefers-color-scheme: light") && html.contains("prefers-color-scheme: dark"),
+            html.contains("prefers-color-scheme: light")
+                && html.contains("prefers-color-scheme: dark"),
             "needs a theme-color for both schemes"
         );
     }
@@ -5886,7 +6449,10 @@ mod tests {
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         // The escaper emits numeric entities, so assert the security property
         // rather than a particular entity spelling.
-        assert!(!html.contains("<img src=x>"), "raw markup must never appear");
+        assert!(
+            !html.contains("<img src=x>"),
+            "raw markup must never appear"
+        );
         assert!(
             html.contains("img src=x") && html.contains(".txt"),
             "the filename text should still be visible: {html}"
@@ -5941,11 +6507,18 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(html.contains("No active uploads."), "table should be re-rendered");
+        assert!(
+            html.contains("No active uploads."),
+            "table should be re-rendered"
+        );
         assert!(!file_path.exists(), "file should be gone");
 
         let response = test_app(state)
-            .oneshot(Request::get(format!("/{code}")).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(format!("/{code}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -6071,7 +6644,10 @@ mod tests {
 
         let err = ensure_writable(&dir).unwrap_err().to_string();
         assert!(err.contains("is not writable"), "unexpected message: {err}");
-        assert!(err.contains("chown -R 1000:1000"), "message must be actionable: {err}");
+        assert!(
+            err.contains("chown -R 1000:1000"),
+            "message must be actionable: {err}"
+        );
 
         // Restore permissions so tempdir cleanup succeeds
         let mut restore = std::fs::metadata(&dir).unwrap().permissions();
@@ -6131,7 +6707,11 @@ mod tests {
             &[("ip", "1.2.3.4"), ("status", "201"), ("code", "ab3x9")],
         );
         let (timestamp, rest) = line.split_once(' ').unwrap();
-        assert_eq!(timestamp.len(), 20, "expected 2026-06-10T12:00:00Z form, got {timestamp}");
+        assert_eq!(
+            timestamp.len(),
+            20,
+            "expected 2026-06-10T12:00:00Z form, got {timestamp}"
+        );
         assert!(timestamp.ends_with('Z') && timestamp.contains('T'));
         assert_eq!(rest, "event=upload ip=1.2.3.4 status=201 code=ab3x9");
     }
@@ -6178,9 +6758,14 @@ mod tests {
         for _ in 0..60 {
             assert!(limiter.acquire_at("ip", start).is_ok());
         }
-        assert!(limiter.acquire_at("ip", start).is_err(), "bucket should be empty");
         assert!(
-            limiter.acquire_at("ip", start + Duration::from_secs(2)).is_ok(),
+            limiter.acquire_at("ip", start).is_err(),
+            "bucket should be empty"
+        );
+        assert!(
+            limiter
+                .acquire_at("ip", start + Duration::from_secs(2))
+                .is_ok(),
             "bucket should refill over time"
         );
     }
@@ -6188,7 +6773,10 @@ mod tests {
     #[test]
     fn client_ip_ignores_forwarded_header_from_untrusted_peer() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 10.0.0.1"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 10.0.0.1"),
+        );
         let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         assert_eq!(client_ip(&headers, Some(&addr), &[]), "127.0.0.1");
         let elsewhere = parse_trusted_proxies("10.0.0.0/8").unwrap();
@@ -6240,7 +6828,9 @@ mod tests {
         assert!(!trusted("192.168.1.6"));
         assert!(trusted("fd12::1"));
         assert!(!trusted("fe80::1"));
-        assert!(parse_trusted_proxies("0.0.0.0/0").unwrap()[0].contains("8.8.8.8".parse().unwrap()));
+        assert!(
+            parse_trusted_proxies("0.0.0.0/0").unwrap()[0].contains("8.8.8.8".parse().unwrap())
+        );
         assert!(parse_trusted_proxies("::/0").unwrap()[0].contains("2001:db8::1".parse().unwrap()));
         assert!(parse_trusted_proxies("").unwrap().is_empty());
         for bad in ["nope", "localhost", "10.0.0.0/", "10.0.0.0/33", "::/129"] {
@@ -6299,7 +6889,11 @@ mod tests {
         let mut state = test_state(tmp.path()).await;
         state.upload_limiter = RateLimiter::new(2);
 
-        for expected in [StatusCode::CREATED, StatusCode::CREATED, StatusCode::TOO_MANY_REQUESTS] {
+        for expected in [
+            StatusCode::CREATED,
+            StatusCode::CREATED,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
             let body = "hello";
             let response = test_app(state.clone())
                 .oneshot(
@@ -6437,7 +7031,11 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(data["error"]["code"], "STORAGE_FULL");
-        assert_eq!(stored_file_count(&state), 1, "the partial file must be removed");
+        assert_eq!(
+            stored_file_count(&state),
+            1,
+            "the partial file must be removed"
+        );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM uploads")
             .fetch_one(&state.pool)
             .await
@@ -6497,8 +7095,14 @@ mod tests {
         config.upload_token = Some("s3cret".to_string());
         let html = render_upload_page(&config, "https://example.com");
         assert!(html.contains(r#"data-auth-required="true""#));
-        assert!(html.contains("X-Upload-Token"), "quickstart should show the auth header");
-        assert!(!html.contains("s3cret"), "the token itself must never reach the page");
+        assert!(
+            html.contains("X-Upload-Token"),
+            "quickstart should show the auth header"
+        );
+        assert!(
+            !html.contains("s3cret"),
+            "the token itself must never reach the page"
+        );
     }
 
     #[test]

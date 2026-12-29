@@ -1,6 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { grantClipboard } from './clipboard';
 
 // Shares through the API and returns the download page URL.
 async function share(page: Page, name: string, body: string | Buffer): Promise<string> {
@@ -118,8 +119,8 @@ test.describe('a coloured preview', () => {
     expect(tokens['tok-number']).toEqual(expect.arrayContaining(['3000', 'false', 'null']));
   });
 
-  test('leaves the text, its line spans, Copy and selection exactly as they were', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test('leaves the text, its line spans, Copy and selection exactly as they were', async ({ page, context, browserName }) => {
+    await grantClipboard(context);
     const text = `\n${RUST}\t// after a tab, then CRLF\r\nfn z() {}\r\n`;
     await page.goto(await share(page, 'plain.txt', text));
     const plainMarkup = await preview(page).innerHTML();
@@ -140,7 +141,10 @@ test.describe('a coloured preview', () => {
       getSelection()!.addRange(range);
       return getSelection()!.toString();
     });
-    expect(selected, 'no line numbers; Chromium leaves out the last line ending').toBe(text.replace(/\r?\n$/, ''));
+    // Chromium leaves out the last line ending, and Firefox and WebKit may keep it.
+    // Firefox's selection also writes each CR as a line break of its own.
+    const shown = browserName === 'firefox' ? text.replace(/\r/g, '\n') : text;
+    expect(selected.replace(/\r?\n$/, ''), 'no line numbers').toBe(shown.replace(/\r?\n$/, ''));
   });
 
   test('keeps Wrap and Show all working', async ({ page }) => {

@@ -1,57 +1,28 @@
 import { test, expect } from '@playwright/test';
-import { spawn, ChildProcess } from 'child_process';
 import { writeFileSync, mkdtempSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { ownServer } from './own-server';
 
-// The shared webServer runs without UPLOAD_TOKEN, so this suite spawns its
-// own token-protected instance on a separate port.
-const PORT = 3100;
-const BASE = `http://127.0.0.1:${PORT}`;
+// The shared server runs without UPLOAD_TOKEN
 const TOKEN = 'e2e-upload-token';
-
-let server: ChildProcess;
+let server: Awaited<ReturnType<typeof ownServer>>;
 
 test.beforeAll(async () => {
-  const repoRoot = join(__dirname, '../..');
-  const bin = process.env.SERVER_BIN || join(repoRoot, 'target/debug/dksend');
-  server = spawn(bin, [], {
-    env: {
-      ...process.env,
-      PORT: String(PORT),
-      UPLOAD_TOKEN: TOKEN,
-      DATA_DIR: mkdtempSync(join(tmpdir(), 'dksend-auth-e2e-')),
-      ACCESS_LOG: '0',
-    },
-    // The server loads static/ relative to its working directory
-    cwd: repoRoot,
-    stdio: 'ignore',
-  });
-  for (let i = 0; i < 50; i++) {
-    try {
-      const response = await fetch(`${BASE}/healthz`);
-      if (response.ok) return;
-    } catch (_) {
-      // not up yet
-    }
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  throw new Error('token-protected server did not become ready');
+  server = await ownServer({ UPLOAD_TOKEN: TOKEN });
 });
 
-test.afterAll(() => {
-  server?.kill('SIGTERM');
-});
+test.afterAll(() => server?.stop());
 
 test.describe('upload authentication', () => {
   test('upload page shows the token field and header hint', async ({ page }) => {
-    await page.goto(BASE);
+    await page.goto(server.base);
     await expect(page.locator('#token')).toBeVisible();
     await expect(page.locator('.notes pre')).toContainText('X-Upload-Token');
   });
 
   test('uploads with the correct token', async ({ page }) => {
-    await page.goto(BASE);
+    await page.goto(server.base);
     const dir = mkdtempSync(join(tmpdir(), 'e2e-'));
     const filePath = join(dir, 'authed.txt');
     writeFileSync(filePath, 'authenticated upload');
@@ -71,7 +42,7 @@ test.describe('upload authentication', () => {
   });
 
   test('shows the server message for a wrong token', async ({ page }) => {
-    await page.goto(BASE);
+    await page.goto(server.base);
     const dir = mkdtempSync(join(tmpdir(), 'e2e-'));
     const filePath = join(dir, 'denied.txt');
     writeFileSync(filePath, 'should not upload');

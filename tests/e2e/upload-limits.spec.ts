@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { media, shareBatch } from './collection-helpers';
 import { emptyUploadBucket, ownServer } from './own-server';
 
-// Runs in Chromium, Firefox and WebKit (see playwright.config.ts): each
-// engine treats a reply that arrives while it is still sending its own way.
+// Each engine treats a reply that arrives while it is still sending its own
+// way, so the Firefox and WebKit runs matter here.
 
 // page.route must see the uploads, and #25's service worker would take them
 test.use({ serviceWorkers: 'block' });

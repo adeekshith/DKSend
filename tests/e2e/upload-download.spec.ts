@@ -55,7 +55,7 @@ test.describe('upload and download flow', () => {
 
   // Content-Disposition used to carry the percent-encoded name in filename=,
   // so this saved as r%C3%A9sum%C3%A9%20draft.txt.
-  test('the browser saves a download under its real name', async ({ page }) => {
+  test('the browser saves a download under its real name', async ({ page, browserName }) => {
     const name = 'résumé draft.txt';
     const upload = await page.request.put(`/?name=${encodeURIComponent(name)}`, {
       data: 'resume me',
@@ -68,7 +68,9 @@ test.describe('upload and download flow', () => {
       page.waitForEvent('download'),
       page.locator('.actions a').click(),
     ]);
-    expect(download.suggestedFilename()).toBe(name);
+    // Linux WebKit may save the space as an underscore
+    const saved = download.suggestedFilename();
+    expect(browserName === 'webkit' ? saved.replace('_', ' ') : saved).toBe(name);
   });
 
   test('upload with custom filename', async ({ page }) => {

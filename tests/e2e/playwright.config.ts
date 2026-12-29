@@ -1,13 +1,17 @@
-import { defineConfig } from '@playwright/test';
+import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: '.',
   testMatch: '*.spec.ts',
+  // The axe scans run once, in their own project
+  testIgnore: 'a11y.spec.ts',
   timeout: 30_000,
   retries: 0,
+  forbidOnly: !!process.env.CI,
+  reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {
     baseURL: 'http://localhost:3000',
-    trace: 'on-first-retry',
+    trace: 'retain-on-failure',
   },
   webServer: {
     // Use a pre-built binary (SERVER_BIN) when available, e.g. in Docker
@@ -27,9 +31,9 @@ export default defineConfig({
   },
   projects: [
     { name: 'chromium', use: { browserName: 'chromium' } },
-    // Firefox and WebKit treat a reply that arrives while they are still
-    // sending differently from Chromium, so the upload-limit spec runs there too
-    { name: 'firefox', use: { browserName: 'firefox' }, testMatch: 'upload-limits.spec.ts' },
-    { name: 'webkit', use: { browserName: 'webkit' }, testMatch: 'upload-limits.spec.ts' },
+    { name: 'firefox', use: { browserName: 'firefox' } },
+    { name: 'webkit', use: { browserName: 'webkit' } },
+    { name: 'mobile-chromium', use: { ...devices['Pixel 7'] } },
+    { name: 'a11y', testMatch: 'a11y.spec.ts', testIgnore: [], use: { browserName: 'chromium' } },
   ],
 });

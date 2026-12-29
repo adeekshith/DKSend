@@ -48,7 +48,8 @@ test('every button shows a focus ring', async ({ page }) => {
   }
 });
 
-test('secondary buttons change background on hover, not just their border', async ({ page }) => {
+test('secondary buttons change background on hover, not just their border', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'a touch screen has no hover');
   await page.goto('/');
   const dir = mkdtempSync(join(tmpdir(), 'dksend-btn-'));
   const file = join(dir, 'hoverme.txt');
@@ -72,6 +73,8 @@ test('secondary buttons change background on hover, not just their border', asyn
 // the container's job, so buttons sitting in a row no longer need overrides to
 // line up with their neighbours.
 test('buttons in a row share one baseline', async ({ page }) => {
+  // Below 720px each row stacks its button under the field
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto('/');
   const dir = mkdtempSync(join(tmpdir(), 'dksend-btn-'));
   const file = join(dir, 'baseline.txt');

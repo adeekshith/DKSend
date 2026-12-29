@@ -1,4 +1,5 @@
 import { test, expect, Locator, Page } from '@playwright/test';
+import { grantClipboard } from './clipboard';
 
 // Shares through the API and returns the download page URL.
 async function share(page: Page, name: string, body: string | Buffer): Promise<string> {
@@ -40,7 +41,7 @@ const lineLayout = (page: Page, nth: number) =>
 
 test.describe('Copy text', () => {
   test.beforeEach(async ({ context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await grantClipboard(context);
   });
 
   const copyButton = (page: Page) => page.locator('[data-copy-from="#file-contents"]');
@@ -127,8 +128,10 @@ test.describe('Copy text', () => {
   });
 
   // Chromium leaves a block's last newline out of a selection, bare <pre> or
-  // not, so everything but that has to survive.
+  // not, and Firefox and WebKit may keep it, so everything but that has to
+  // survive.
   const SELECTABLE = NOTE.replace(/\n$/, '');
+  const selectable = (text: string) => text.replace(/\n$/, '');
 
   test('selecting the whole preview leaves out the line numbers', async ({ page }) => {
     await page.goto(await share(page, 'select.txt', NOTE));
@@ -140,9 +143,9 @@ test.describe('Copy text', () => {
       getSelection()!.addRange(range);
       return getSelection()!.toString();
     });
-    expect(selected).toBe(SELECTABLE);
+    expect(selectable(selected)).toBe(SELECTABLE);
     await page.keyboard.press('ControlOrMeta+C');
-    expect(await clipboard(page)).toBe(SELECTABLE);
+    expect(selectable(await clipboard(page))).toBe(SELECTABLE);
   });
 
   test('a mouse selection copied with the keyboard carries no line numbers', async ({ page }) => {
@@ -155,10 +158,12 @@ test.describe('Copy text', () => {
     await page.keyboard.press('ControlOrMeta+C');
     const copied = await clipboard(page);
     expect(copied).not.toMatch(/\d/);
-    expect(copied).toBe(SELECTABLE);
+    expect(selectable(copied)).toBe(SELECTABLE);
   });
 
   test('blank lines keep the height of a line', async ({ page }) => {
+    // Wide enough that the CJK and emoji line never wraps, whatever the fonts
+    await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto(await share(page, 'blank.txt', NOTE));
     const heights = await page
       .locator('#file-contents .ln')
@@ -309,7 +314,7 @@ test.describe('Share and verify', () => {
   });
 
   test('once opened, its QR and every copy button work', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await grantClipboard(context);
     await page.goto(await share(page, 'tools.txt', NOTE));
     await page.getByText('Share and verify').click();
     await expect(page.locator('.qr-block svg')).toBeVisible();
@@ -406,6 +411,7 @@ test.describe('on a phone, the meta line', () => {
 });
 
 test('the actions sit beside the filename, and stack under it below 720px', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(await share(page, 'layout.txt', NOTE));
   const download = page.getByRole('link', { name: 'Download' });
   const heading = (await page.locator('.file-head h2').boundingBox())!;

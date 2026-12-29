@@ -1,63 +1,9 @@
 import { test, expect, Page } from '@playwright/test';
 import { createHash, randomBytes } from 'crypto';
-import { closeSync, ftruncateSync, mkdtempSync, openSync, writeFileSync } from 'fs';
-import { join } from 'path';
-import { tmpdir } from 'os';
+import { openWithWorker, shareFromMenu, sparseFile, tempFile } from './share-menu';
 
 const ORIGIN = 'http://localhost:3000';
 const DEFAULT_LABEL = 'Drag & drop or click to choose a file';
-
-type FilePayload = { name: string; mimeType: string; buffer: Buffer };
-type Share = { files?: string[] | FilePayload[]; title?: string; text?: string; url?: string };
-
-// What Chrome does with the manifest's share_target: a multipart form POST
-// to /share, files under "files" and the text parts under their own names
-async function shareFromMenu(page: Page, { files = [], ...fields }: Share) {
-  await page.evaluate((fields) => {
-    const form = document.createElement('form');
-    form.id = 'share-menu';
-    form.method = 'post';
-    form.action = '/share';
-    form.enctype = 'multipart/form-data';
-    form.hidden = true;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.name = 'files';
-    input.multiple = true;
-    form.append(input);
-    for (const [name, value] of Object.entries(fields)) {
-      const field = document.createElement('input');
-      field.name = name;
-      field.value = value as string;
-      form.append(field);
-    }
-    document.body.append(form);
-  }, fields);
-  if (files.length) {
-    await page.locator('#share-menu input[type=file]').setInputFiles(files);
-  }
-  await page.locator('#share-menu').evaluate((form: HTMLFormElement) => form.submit());
-}
-
-async function openWithWorker(page: Page) {
-  await page.goto('/');
-  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-}
-
-function tempFile(name: string, contents: string | Buffer) {
-  const path = join(mkdtempSync(join(tmpdir(), 'share-')), name);
-  writeFileSync(path, contents);
-  return path;
-}
-
-// All zeros and sparse, so no memory or disk goes on its size
-function sparseFile(name: string, size: number) {
-  const path = join(mkdtempSync(join(tmpdir(), 'share-')), name);
-  const fd = openSync(path, 'w');
-  ftruncateSync(fd, size);
-  closeSync(fd);
-  return path;
-}
 
 const storedShares = (page: Page) =>
   page.evaluate(async () => (await caches.keys()).filter((name) => name.startsWith('dksend-share')));
