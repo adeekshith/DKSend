@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+mod highlight;
 mod media;
 use media::{FileKind, Preview};
 
@@ -2367,9 +2368,9 @@ trait RenderPage: askama::Template {
 impl<T: askama::Template> RenderPage for T {}
 
 // Everything /static serves. Hashed together into one version, so a change to
-// any of them busts all three URLs — simpler than per-file versions and the
+// any of them busts every asset URL — simpler than per-file versions and the
 // assets always ship as a set.
-const STATIC_ASSETS: [&str; 3] = ["app.css", "app.js", "qr.js"];
+const STATIC_ASSETS: [&str; 5] = ["app.css", "app.js", "qr.js", "prism.js", "highlight.js"];
 
 // Static assets are served immutable for a year, so the version in their URL
 // must change whenever their bytes do. Deriving it from a content hash removes
@@ -2546,16 +2547,21 @@ struct TextPreview<'a> {
     // and the copy button, which reads textContent, copies the upload as is.
     lines: Option<Vec<&'a str>>,
     gutter_digits: u32,
+    // The Prism grammar the browser colours the text with
+    language: Option<&'static str>,
 }
 
 impl<'a> TextPreview<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, filename: &str) -> Self {
         let line_count = text.split_inclusive('\n').count();
+        let numbered = line_count <= MAX_NUMBERED_LINES;
         TextPreview {
             text,
             line_count,
-            lines: (line_count <= MAX_NUMBERED_LINES).then(|| text.split_inclusive('\n').collect()),
+            lines: numbered.then(|| text.split_inclusive('\n').collect()),
             gutter_digits: line_count.max(1).ilog10() + 1,
+            language: highlight::language_for(filename)
+                .filter(|_| numbered && text.len() <= highlight::MAX_BYTES),
         }
     }
 
@@ -2676,7 +2682,7 @@ fn render_download_page(
         // The template escapes the text into a <pre>; the copy button reads it
         // back from the element via data-copy-from, so the content is never
         // duplicated into an attribute.
-        preview: text.map(TextPreview::new),
+        preview: text.map(|text| TextPreview::new(text, &record.original_filename)),
     }
     .render_page()
 }
@@ -3227,9 +3233,36 @@ mod tests {
     }
 
     fn text_page(text: &str) -> String {
+        named_text_page("t.txt", text)
+    }
+
+    fn named_text_page(name: &str, text: &str) -> String {
         let config = test_config(PathBuf::from("./data"));
-        let record = sample_record("t.txt", text.len() as u64);
+        let record = sample_record(name, text.len() as u64);
         render_download_page(&record, "https://example.com", Some(text), None, &config)
+    }
+
+    // The grammar the preview's data-lang names. The highlighter's scripts
+    // must load exactly when there is one.
+    fn page_grammar(html: &str) -> Option<&str> {
+        let preview_tag = html
+            .split_once(r#"<pre id="file-contents""#)
+            .map_or("", |(_, rest)| rest.split('>').next().unwrap());
+        let language = preview_tag
+            .split_once(r#"data-lang=""#)
+            .map(|(_, rest)| rest.split('"').next().unwrap());
+        for script in ["/static/prism.js?v=", "/static/highlight.js?v="] {
+            assert_eq!(
+                html.contains(script),
+                language.is_some(),
+                "{script} loads only with a grammar"
+            );
+        }
+        assert_eq!(
+            html.matches("data-lang").count(),
+            usize::from(language.is_some())
+        );
+        language
     }
 
     // The raw markup inside #file-contents.
@@ -3292,7 +3325,7 @@ mod tests {
             (&long_line, &[&long_line]),
         ];
         for (text, expected) in cases {
-            let preview = TextPreview::new(text);
+            let preview = TextPreview::new(text, "t.txt");
             assert_eq!(
                 preview.line_count,
                 expected.len(),
@@ -3412,6 +3445,78 @@ mod tests {
                 "and Show all says so"
             );
         }
+    }
+
+    #[test]
+    fn preview_names_a_grammar_only_for_a_known_language() {
+        let code = "fn main() {}\n";
+        assert_eq!(
+            page_grammar(&named_text_page("main.rs", code)),
+            Some("rust")
+        );
+        assert_eq!(
+            page_grammar(&named_text_page("app.py", code)),
+            Some("python")
+        );
+        assert_eq!(
+            page_grammar(&named_text_page("Dockerfile", "FROM alpine\n")),
+            Some("docker")
+        );
+        assert_eq!(page_grammar(&named_text_page("notes.txt", code)), None);
+        assert_eq!(page_grammar(&named_text_page("README", code)), None);
+        assert_eq!(page_grammar(&named_text_page("data.csv", "a,b\n")), None);
+    }
+
+    #[test]
+    fn preview_names_no_grammar_past_the_highlight_caps() {
+        let at_byte_cap = format!("{}\n", "x".repeat(highlight::MAX_BYTES - 1));
+        assert_eq!(
+            page_grammar(&named_text_page("big.rs", &at_byte_cap)),
+            Some("rust")
+        );
+        let over_byte_cap = format!("{at_byte_cap}x");
+        let html = named_text_page("big.rs", &over_byte_cap);
+        assert_eq!(page_grammar(&html), None);
+        assert_eq!(
+            preview_text(&html),
+            over_byte_cap,
+            "still previewed, just not coloured"
+        );
+
+        let at_line_cap = "x\n".repeat(MAX_NUMBERED_LINES);
+        assert_eq!(
+            page_grammar(&named_text_page("long.rs", &at_line_cap)),
+            Some("rust")
+        );
+        let over_line_cap = "x\n".repeat(MAX_NUMBERED_LINES + 1);
+        assert_eq!(
+            page_grammar(&named_text_page("long.rs", &over_line_cap)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_text_preview_loads_the_highlighter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path()).await;
+        let code = download_page_html(&state, "main.rs", b"fn main() {}\n".to_vec()).await;
+        assert_eq!(
+            page_grammar(&code),
+            Some("rust"),
+            "through the real handler"
+        );
+
+        let binary = download_page_html(&state, "blob.rs", vec![0x00, 0x01, 0x02, 0xff]).await;
+        assert_eq!(page_grammar(&binary), None);
+        for (name, bytes, _) in media::tests::inline_samples() {
+            let html = download_page_html(&state, &format!("{name}.rs"), bytes.to_vec()).await;
+            assert_eq!(page_grammar(&html), None, "{name} named .rs is still media");
+        }
+        state.config.max_file_size = INLINE_TEXT_LIMIT + 1024;
+        let big = vec![b'a'; (INLINE_TEXT_LIMIT + 1) as usize];
+        let big = download_page_html(&state, "big.rs", big).await;
+        assert!(!big.contains("content-block"), "too big to preview");
+        assert_eq!(page_grammar(&big), None);
     }
 
     #[tokio::test]
