@@ -202,8 +202,9 @@ pub(crate) fn sniff(head: &[u8]) -> Option<&'static FileKind> {
 fn iso_media(head: &[u8]) -> Option<&'static FileKind> {
     let size = u32::from_be_bytes(head.get(..4)?.try_into().ok()?) as usize;
     let ftyp = &head[..size.min(head.len())];
-    let compatible = ftyp.get(16..).unwrap_or_default().chunks_exact(4);
-    let brands: Vec<&[u8]> = ftyp.get(8..12).into_iter().chain(compatible).collect();
+    let (compatible, _) = ftyp.get(16..).unwrap_or_default().as_chunks::<4>();
+    let major = ftyp.get(8..12).and_then(|brand| brand.try_into().ok());
+    let brands: Vec<&[u8; 4]> = major.into_iter().chain(compatible).collect();
     let any = |names: &[&[u8; 4]]| {
         brands
             .iter()

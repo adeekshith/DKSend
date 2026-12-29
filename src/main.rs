@@ -712,20 +712,20 @@ async fn handle_upload(
         &state.config.trusted_proxies,
     );
 
-    if let Some(limiter) = &state.upload_limiter {
-        if !limiter.allow(&client) {
-            log_access(
-                &state.config,
-                "upload",
-                &[("ip", &client), ("status", "429")],
-            );
-            return rate_limited(upload_error(
-                response_mode,
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
-                "Too many requests. Try again shortly.",
-            ));
-        }
+    if let Some(limiter) = &state.upload_limiter
+        && !limiter.allow(&client)
+    {
+        log_access(
+            &state.config,
+            "upload",
+            &[("ip", &client), ("status", "429")],
+        );
+        return rate_limited(upload_error(
+            response_mode,
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many requests. Try again shortly.",
+        ));
     }
 
     if !upload_authorized(&headers, &state.config) {
@@ -878,7 +878,7 @@ async fn handle_upload(
             let _ = fs::remove_file(&file_path).await;
             return storage_full(&state.config, response_mode, &client);
         }
-        if let Err(_) = file.write_all(&chunk).await {
+        if file.write_all(&chunk).await.is_err() {
             let _ = fs::remove_file(&file_path).await;
             return upload_error(
                 response_mode,
@@ -925,7 +925,7 @@ async fn handle_upload(
     let stored_path = file_path.to_string_lossy().to_string();
     let delete_token = generate_delete_token();
 
-    if let Err(_) = sqlx::query(
+    if sqlx::query(
         "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&code)
@@ -938,6 +938,7 @@ async fn handle_upload(
     .bind(&delete_token)
     .execute(&state.pool)
     .await
+    .is_err()
     {
         let _ = fs::remove_file(&file_path).await;
         return upload_error(
@@ -1089,17 +1090,17 @@ async fn download_page(
     let json = prefers_json(&headers);
     let html = |status, message: &str| html_error(status, message, &state.config);
 
-    if let Some(limiter) = &state.lookup_limiter {
-        if !limiter.allow(&client) {
-            log_access(&state.config, "page", &[("ip", &client), ("status", "429")]);
-            return rate_limited(negotiated_error(
-                json,
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
-                "Too many requests. Try again shortly.",
-                html,
-            ));
-        }
+    if let Some(limiter) = &state.lookup_limiter
+        && !limiter.allow(&client)
+    {
+        log_access(&state.config, "page", &[("ip", &client), ("status", "429")]);
+        return rate_limited(negotiated_error(
+            json,
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many requests. Try again shortly.",
+            html,
+        ));
     }
 
     let record = match fetch_upload(&state.pool, &code).await {
@@ -1249,21 +1250,21 @@ async fn raw_download(
         )
     };
 
-    if let Some(limiter) = &state.lookup_limiter {
-        if !limiter.allow(&client) {
-            log_access(
-                &state.config,
-                "download",
-                &[("ip", &client), ("status", "429")],
-            );
-            return rate_limited(negotiated_error(
-                json,
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
-                "Too many requests. Try again shortly.",
-                plain_error,
-            ));
-        }
+    if let Some(limiter) = &state.lookup_limiter
+        && !limiter.allow(&client)
+    {
+        log_access(
+            &state.config,
+            "download",
+            &[("ip", &client), ("status", "429")],
+        );
+        return rate_limited(negotiated_error(
+            json,
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many requests. Try again shortly.",
+            plain_error,
+        ));
     }
 
     let record = match fetch_upload(&state.pool, &code).await {
@@ -1778,19 +1779,19 @@ async fn admin_list_action(
         client_addr.as_ref(),
         &state.config.trusted_proxies,
     );
-    if let Some(limiter) = &state.lookup_limiter {
-        if !limiter.allow(&client) {
-            log_access(
-                &state.config,
-                "admin",
-                &[("ip", &client), ("status", "429")],
-            );
-            return rate_limited(html_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many requests. Try again shortly.",
-                &state.config,
-            ));
-        }
+    if let Some(limiter) = &state.lookup_limiter
+        && !limiter.allow(&client)
+    {
+        log_access(
+            &state.config,
+            "admin",
+            &[("ip", &client), ("status", "429")],
+        );
+        return rate_limited(html_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests. Try again shortly.",
+            &state.config,
+        ));
     }
     if !admin_token_valid(&state.config, &form.token) {
         log_access(
@@ -1823,19 +1824,19 @@ async fn admin_delete_action(
         client_addr.as_ref(),
         &state.config.trusted_proxies,
     );
-    if let Some(limiter) = &state.lookup_limiter {
-        if !limiter.allow(&client) {
-            log_access(
-                &state.config,
-                "admin_delete",
-                &[("ip", &client), ("status", "429"), ("code", &code)],
-            );
-            return rate_limited(html_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many requests. Try again shortly.",
-                &state.config,
-            ));
-        }
+    if let Some(limiter) = &state.lookup_limiter
+        && !limiter.allow(&client)
+    {
+        log_access(
+            &state.config,
+            "admin_delete",
+            &[("ip", &client), ("status", "429"), ("code", &code)],
+        );
+        return rate_limited(html_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests. Try again shortly.",
+            &state.config,
+        ));
     }
     if !admin_token_valid(&state.config, &form.token) {
         log_access(
@@ -2218,9 +2219,9 @@ fn clamp_expiry(duration: Duration, config: &AppConfig) -> (Duration, Option<Str
 
 fn duration_short(duration: Duration) -> String {
     let secs = duration.as_secs();
-    if secs % 86_400 == 0 {
+    if secs.is_multiple_of(86_400) {
         format!("{}d", secs / 86_400)
-    } else if secs % 3_600 == 0 {
+    } else if secs.is_multiple_of(3_600) {
         format!("{}h", secs / 3_600)
     } else {
         format!("{}m", secs / 60)

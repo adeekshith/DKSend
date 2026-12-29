@@ -94,6 +94,8 @@ async fn send(app: &Router, request: Request<Body>) -> Reply {
     }
 }
 
+type Headers<'a> = Vec<(&'a str, &'a str)>;
+
 fn request(
     method: Method,
     uri: &str,
@@ -750,7 +752,7 @@ async fn inline_keeps_ranges_head_and_validators() {
     let etag = full.header(header::ETAG).unwrap().to_string();
     let last_modified = full.header(header::LAST_MODIFIED).unwrap().to_string();
     let stale = format!("\"{}\"", "0".repeat(64));
-    let cases: Vec<(Method, Vec<(&str, &str)>, StatusCode)> = vec![
+    let cases: Vec<(Method, Headers, StatusCode)> = vec![
         (Method::GET, vec![], StatusCode::OK),
         (Method::HEAD, vec![], StatusCode::OK),
         (
