@@ -94,12 +94,13 @@ for (const colorScheme of ['light', 'dark'] as const) {
       }
     });
 
-    test('a collection: its upload result, page, and delete page before and after', async ({ page }) => {
+    test('a collection: its upload result with each file\'s Delete link, page, and delete page before and after', async ({ page }) => {
       await page.goto('/');
       await dropFiles(page, batch(4, { images: 2 }));
       await page.click('button[type="submit"]');
       await expect(page.locator('[data-result] h3')).toHaveText('Uploaded', { timeout: 20_000 });
       await page.locator('[data-result] details.file-results summary').click();
+      await expect(page.locator('[data-result] .file-results a.file-delete')).toHaveCount(4);
       await expectAccessible(page);
 
       const created = await shareBatch(page.request, batch(6));
