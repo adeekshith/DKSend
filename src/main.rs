@@ -1101,8 +1101,23 @@ async fn service_worker() -> Response {
 // worker was running (first visit, unsupported browser, cleared site data)
 // and the share is lost: the upload page says so, and loading it sets the
 // worker up for the next share.
-async fn share_without_worker() -> Redirect {
+async fn share_without_worker(State(state): State<AppState>, body: Body) -> Redirect {
+    discard_body(body, state.config.max_file_size).await;
     Redirect::to("/?shared=unavailable")
+}
+
+// A browser still sending a body stalls on an answer that arrives first,
+// rather than following it. Stops after `limit` bytes so an endless body
+// can't hold the connection.
+async fn discard_body(body: Body, limit: u64) {
+    let mut stream = body.into_data_stream();
+    let mut read = 0;
+    while read < limit {
+        match stream.next().await {
+            Some(Ok(chunk)) => read += chunk.len() as u64,
+            _ => break,
+        }
+    }
 }
 
 // Hand-written; api_tests.rs holds it to the routes and to real responses
@@ -4580,6 +4595,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/?shared=unavailable");
         assert_eq!(std::fs::read_dir(files_dir).unwrap().count(), 0, "a share must never upload by itself");
+    }
+
+    #[tokio::test]
+    async fn a_share_body_is_read_only_up_to_the_upload_limit() {
+        let endless = futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(axum::body::Bytes::from_static(&[0; 1024])));
+        tokio::time::timeout(Duration::from_secs(5), discard_body(Body::from_stream(endless), 1024 * 1024))
+            .await
+            .expect("stops at the limit");
     }
 
     // The new fixed paths shadow /{code}, whose PUT uploads under that name

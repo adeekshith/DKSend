@@ -183,9 +183,10 @@ test.describe('with service workers blocked', () => {
     expect(errors).toEqual([]);
   });
 
+  // 5 MB, so the browser is still sending when the server answers
   test('a share the server gets lands on the upload page with a notice', async ({ page }) => {
     await page.goto('/');
-    await shareFromMenu(page, { files: [tempFile('lost.jpg', 'never stored')] });
+    await shareFromMenu(page, { files: [tempFile('lost.jpg', randomBytes(5 * 1024 * 1024))] });
     await expect(page.locator('[data-result] [role="alert"]')).toContainText('Share again');
     await expect(page).toHaveURL(`${ORIGIN}/`);
     await expect(page.locator('#drop-zone span')).toHaveText(DEFAULT_LABEL);
