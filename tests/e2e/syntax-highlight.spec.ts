@@ -50,11 +50,33 @@ const highlighted = (page: Page) =>
     ),
   );
 
+// Every highlight is registered at once, already filled.
 async function openColoured(page: Page, name: string, text: string) {
   await page.goto(await share(page, name, text));
   await expect.poll(() => highlightCount(page)).toBeGreaterThan(0);
   return highlighted(page);
 }
+
+// Records the longest the page's main thread went without running a 20 ms
+// timer, from the first script on.
+const trackStalls = (page: Page) =>
+  page.addInitScript(() => {
+    let last = performance.now();
+    (window as any).longestStall = 0;
+    setInterval(() => {
+      const now = performance.now();
+      (window as any).longestStall = Math.max((window as any).longestStall, now - last);
+      last = now;
+    }, 20);
+  });
+const longestStall = (page: Page): Promise<number> => page.evaluate(() => (window as any).longestStall);
+
+// Prism needs seconds or minutes for these, growing faster than their size.
+const CRAFTED = [
+  ['quotes.sh', `"'\``.repeat(2730) + '\n'],
+  ['identifier.js', `${'a'.repeat(65536)}\n`],
+  ['brackets.md', `${'['.repeat(32768)}\n`],
+] as const;
 
 // A page whose preview is never coloured: no grammar named, no highlighter
 // script, no highlights once app.js has run.
@@ -157,6 +179,86 @@ test.describe('a coloured preview', () => {
   });
 });
 
+test.describe('tokenizing in a worker', () => {
+  // QA's case: on the page itself this stalled Chromium for 7.5 s
+  test('a crafted code file never stalls the page', async ({ page }) => {
+    await trackStalls(page);
+    await page.goto(await share(page, 'x.sh', `"'\``.repeat(2730) + '\n'));
+    await page.waitForTimeout(800);
+    await page.evaluate(() => 1);
+    expect(await longestStall(page)).toBeLessThan(500);
+  });
+
+  test('no crafted file stalls the page or Wrap while Prism works on it', async ({ page }) => {
+    await trackStalls(page);
+    for (const [name, text] of CRAFTED) {
+      await page.goto(await share(page, name, text));
+      const wrap = page.getByRole('button', { name: 'Wrap' });
+      await wrap.click();
+      await expect(wrap).toHaveAttribute('aria-pressed', 'false', { timeout: 500 });
+      await page.waitForTimeout(2500);
+      expect(await longestStall(page), name).toBeLessThan(500);
+      expect(await preview(page).evaluate((el) => el.textContent)).toBe(text);
+    }
+  });
+
+  test('past the time budget, the text stays plain and the worker is stopped', async ({ page }) => {
+    const [name, text] = CRAFTED[0];
+    const worker = page.waitForEvent('worker');
+    await page.goto(await share(page, name, text));
+    expect((await worker).url()).toContain('/static/highlight-worker.js?v=');
+    // Two seconds of budget, then Chromium lets a terminated worker run up to
+    // two more before it stops it, off the page's thread.
+    await expect.poll(() => page.workers().length, { timeout: 6000 }).toBe(0);
+    expect(await highlightCount(page)).toBe(0);
+    await page.waitForTimeout(500);
+    expect(await highlightCount(page)).toBe(0);
+    expect(await preview(page).evaluate((el) => el.textContent)).toBe(text);
+  });
+
+  // A long line full of ranges made every later click slow: 32,000 in one
+  // minified line took 5 s per click in Chromium, and WebKit took 8.7 s to
+  // unwrap a 25 KB line of 1,000. A line now gets fewer the longer it is.
+  test('long dense lines are coloured only at their start, and Wrap stays quick', async ({ page }) => {
+    const dense = (length: number) => {
+      let line = '';
+      for (let i = 0; line.length < length; i++) line += `f(a${i},"s",${i});`;
+      return line.slice(0, length);
+    };
+    const text = `let short = 1;\n${dense(1000)}\n${dense(98 * 1024)}\n`;
+    await openColoured(page, 'bundle.min.js', text);
+    const perLine = await page.locator('#file-contents .ln').evaluateAll((lines) => {
+      const counts = lines.map(() => 0);
+      for (const ranges of CSS.highlights.values()) {
+        for (const range of ranges) counts[lines.indexOf(range.startContainer.parentElement!)] += 1;
+      }
+      return counts;
+    });
+    expect(perLine[0], 'a short line keeps every range').toBeGreaterThanOrEqual(4);
+    expect(perLine[1], 'a 1,000-character line keeps a few').toBeGreaterThan(0);
+    expect(perLine[1]).toBeLessThanOrEqual(30);
+    expect(perLine[2], 'a 98 KB line stays plain').toBe(0);
+
+    const wrap = page.getByRole('button', { name: 'Wrap' });
+    for (const pressed of ['false', 'true']) {
+      const clickToFrame = await page.evaluate(() => {
+        const started = performance.now();
+        document.querySelector<HTMLButtonElement>('[data-wrap-toggle]')!.click();
+        return new Promise<number>((resolve) =>
+          requestAnimationFrame(() => setTimeout(() => resolve(performance.now() - started))),
+        );
+      });
+      await expect(wrap).toHaveAttribute('aria-pressed', pressed);
+      expect(clickToFrame, `Wrap to ${pressed}`).toBeLessThan(1000);
+    }
+  });
+
+  test('a normal file is still coloured, and its worker stopped after', async ({ page }) => {
+    await openColoured(page, 'main.rs', RUST);
+    await expect.poll(() => page.workers().length).toBe(0);
+  });
+});
+
 test.describe('no colouring', () => {
   test('for a file over 100 KB or 5,000 lines', async ({ page }) => {
     const overBytes = rustLines(1700);
@@ -190,7 +292,9 @@ test.describe('no colouring', () => {
     expect(fetched.filter((path) => /prism|highlight/.test(path))).toEqual([]);
 
     await openColoured(page, 'main.rs', RUST);
-    expect(fetched).toEqual(expect.arrayContaining(['/static/prism.js', '/static/highlight.js']));
+    expect(fetched).toEqual(
+      expect.arrayContaining(['/static/highlight.js', '/static/highlight-worker.js', '/static/prism.js']),
+    );
   });
 });
 

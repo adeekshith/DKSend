@@ -3101,15 +3101,16 @@ trait RenderPage: askama::Template {
 }
 impl<T: askama::Template> RenderPage for T {}
 
-// Every /static file a page or the manifest links to. Hashed together into
-// one version, so a change to any of them busts every asset URL — simpler than
-// per-file versions and the assets always ship as a set.
-const STATIC_ASSETS: [&str; 9] = [
+// Every /static file a page loads or the manifest links to. Hashed together
+// into one version, so a change to any of them busts every asset URL — simpler
+// than per-file versions and the assets always ship as a set.
+const STATIC_ASSETS: [&str; 10] = [
     "app.css",
     "app.js",
     "qr.js",
     "prism.js",
     "highlight.js",
+    "highlight-worker.js",
     "icon-192.png",
     "icon-512.png",
     "icon-maskable-512.png",
@@ -4072,8 +4073,8 @@ mod tests {
         render_download_page(&record, "https://example.com", Some(text), None, &config)
     }
 
-    // The grammar the preview's data-lang names. The highlighter's scripts
-    // must load exactly when there is one.
+    // The grammar the preview's data-lang names. The highlighter must load
+    // exactly when there is one, and Prism only ever in its worker.
     fn page_grammar(html: &str) -> Option<&str> {
         let preview_tag = html
             .split_once(r#"<pre id="file-contents""#)
@@ -4081,9 +4082,8 @@ mod tests {
         let language = preview_tag
             .split_once(r#"data-lang=""#)
             .map(|(_, rest)| rest.split('"').next().unwrap());
-        for script in ["/static/prism.js?v=", "/static/highlight.js?v="] {
-            assert_eq!(html.contains(script), language.is_some(), "{script} loads only with a grammar");
-        }
+        assert_eq!(html.contains("/static/highlight.js?v="), language.is_some());
+        assert!(!html.contains("prism.js"), "the page never runs Prism itself");
         assert_eq!(html.matches("data-lang").count(), usize::from(language.is_some()));
         language
     }

@@ -1,86 +1,52 @@
 // Colours the text preview in the browser, so the server still sends plain
-// text. Prism (static/prism.js) tokenizes the preview's text, and each token
-// becomes a range over the text nodes already on the page, registered with the
-// CSS Custom Highlight API and painted by ::highlight(tok-…) in app.css. The
-// DOM never changes, so Copy, selection and the line spans work as without
-// it, and a browser without the API shows plain text.
+// text. A worker (static/highlight-worker.js) tokenizes the preview's text
+// with Prism, and each token becomes a range over the text nodes already on
+// the page, registered with the CSS Custom Highlight API and painted by
+// ::highlight(tok-…) in app.css. The DOM never changes, so Copy, selection
+// and the line spans work as without it, and a browser without the API shows
+// plain text.
 
-// The palette, each colour with the Prism token types and aliases it paints.
-// Code inside a string's interpolation is not string, so that one is plain.
-export const COLOURS = {
-  comment: ['comment', 'prolog', 'doctype', 'cdata', 'shebang'],
-  keyword: ['keyword', 'atrule', 'rule', 'important', 'coord'],
-  string: ['string', 'char', 'template-string', 'regex', 'url', 'attr-value', 'code'],
-  number: ['number', 'boolean', 'constant', 'symbol', 'null', 'entity', 'warning'],
-  function: ['function', 'macro', 'decorator', 'target'],
-  type: ['class-name', 'builtin', 'namespace', 'attr-name', 'selector'],
-  property: ['property', 'key', 'tag', 'variable', 'environment'],
-  punctuation: ['punctuation', 'operator'],
-  inserted: ['inserted'],
-  deleted: ['deleted', 'error'],
-  '': ['interpolation'],
-};
+// Prism takes super-linear time on some inputs, so a crafted file could keep
+// the worker busy for minutes; past this the text just stays plain.
+const TOKENIZE_BUDGET_MS = 2000;
 
-const COLOUR_OF = new Map(
-  Object.entries(COLOURS).flatMap(([colour, names]) => names.map((name) => [name, colour])),
-);
+// Ranges are made on the page in slices this long, so input waits no longer.
+const SLICE_MS = 8;
 
-// A token's own colour, by its type and then its aliases; undefined if none.
-const colourOf = (token) =>
-  [token.type, ...[token.alias ?? []].flat()]
-    .map((name) => COLOUR_OF.get(name))
-    .find((colour) => colour !== undefined);
+// Ranges in one long text node make every later click slow: WebKit's cost
+// grows with the node's length times its ranges (a 25 KB line with 1,000 of
+// them took 8.7 s to unwrap), Chromium's with the ranges squared (32,000 in
+// one line, 5 s per click). So a node gets at most this budget over its
+// length: 300 ranges on a 100-character line, none on a 99 KB one. The rest
+// of the node stays plain.
+const RANGE_BUDGET_PER_NODE = 30_000;
 
-// Prism's token tree as [start, end, colour] spans of the text, in order. A
-// token with no colour of its own takes its parent's, plain text gets no span,
-// and touching spans of one colour merge.
-export const colourSpans = (tokens) => {
-  const spans = [];
-  let offset = 0;
-  const visit = (content, colour) => {
-    if (Array.isArray(content)) {
-      content.forEach((part) => visit(part, colour));
-      return;
-    }
-    if (typeof content !== 'string') {
-      visit(content.content, colourOf(content) ?? colour);
-      return;
-    }
-    const start = offset;
-    offset += content.length;
-    if (!colour) {
-      return;
-    }
-    const last = spans.at(-1);
-    if (last?.[1] === start && last[2] === colour) {
-      last[1] = offset;
-    } else {
-      spans.push([start, offset, colour]);
-    }
-  };
-  visit(tokens, '');
-  return spans;
-};
-
-// Cuts spans where text nodes meet, so each range stays inside one line's
-// node: [node index, start, end, colour], with offsets into that node.
-export const nodePieces = (spans, nodeLengths) => {
-  const pieces = [];
+// Cuts flat [start, end, colour, …] spans where text nodes meet, so each
+// range stays inside one line's node: yields [node index, start, end,
+// colour], with offsets into that node, and at most rangeBudget / its length
+// per node.
+export function* nodePieces(spans, nodeLengths, rangeBudget) {
   let node = 0;
   let nodeStart = 0;
-  for (const [start, end, colour] of spans) {
-    for (let from = start; from < end; ) {
+  let inNode = 0;
+  for (let i = 0; i < spans.length; i += 3) {
+    const end = spans[i + 1];
+    const colour = spans[i + 2];
+    for (let from = spans[i]; from < end; ) {
       while (nodeStart + nodeLengths[node] <= from) {
         nodeStart += nodeLengths[node];
         node += 1;
+        inNode = 0;
       }
       const to = Math.min(end, nodeStart + nodeLengths[node]);
-      pieces.push([node, from - nodeStart, to - nodeStart, colour]);
+      if ((inNode + 1) * nodeLengths[node] <= rangeBudget) {
+        inNode += 1;
+        yield [node, from - nodeStart, to - nodeStart, colour];
+      }
       from = to;
     }
   }
-  return pieces;
-};
+}
 
 const textNodes = (root) => {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -91,28 +57,46 @@ const textNodes = (root) => {
   return nodes;
 };
 
-const highlight = (preview, prism, grammar) => {
-  const nodes = textNodes(preview);
-  const tokens = prism.tokenize(nodes.map((node) => node.data).join(''), grammar);
-  const pieces = nodePieces(colourSpans(tokens), nodes.map((node) => node.length));
-  const highlights = new Map();
-  for (const [index, startOffset, endOffset, colour] of pieces) {
-    if (!highlights.has(colour)) {
-      highlights.set(colour, new Highlight());
-    }
+// The worker's { colours, spans }, or null if it fails or overruns the budget.
+const tokenize = (text, language) =>
+  new Promise((resolve) => {
+    const version = new URL(import.meta.url).search;
+    const worker = new Worker(new URL(`highlight-worker.js${version}`, import.meta.url));
+    const finish = (result) => {
+      clearTimeout(timer);
+      worker.terminate();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(null), TOKENIZE_BUDGET_MS);
+    worker.onmessage = ({ data }) => finish(data);
+    worker.onerror = () => finish(null);
+    worker.postMessage({ text, language });
+  });
+
+const nextTask = () => new Promise((resolve) => setTimeout(resolve));
+
+// Registered once, all filled: Chromium rebuilds every highlight's markers
+// whenever one changes, so filling registered ones slice by slice took seconds.
+const register = async (nodes, { colours, spans }) => {
+  const highlights = colours.map((colour) => colour && new Highlight());
+  const nodeLengths = nodes.map((node) => node.length);
+  let sliceStart = performance.now();
+  for (const [index, startOffset, endOffset, colour] of nodePieces(spans, nodeLengths, RANGE_BUDGET_PER_NODE)) {
     const node = nodes[index];
     // Static: the text never changes, so live ranges would only cost upkeep.
-    highlights.get(colour).add(new StaticRange({ startContainer: node, startOffset, endContainer: node, endOffset }));
+    highlights[colour].add(new StaticRange({ startContainer: node, startOffset, endContainer: node, endOffset }));
+    if (performance.now() - sliceStart > SLICE_MS) {
+      await nextTask();
+      sliceStart = performance.now();
+    }
   }
-  for (const [colour, ranges] of highlights) {
-    CSS.highlights.set(`tok-${colour}`, ranges);
-  }
+  colours.forEach((colour, i) => colour && CSS.highlights.set(`tok-${colour}`, highlights[i]));
 };
 
 const preview = document.querySelector('#file-contents[data-lang]');
-const prism = preview && window.Prism;
-const grammar = prism?.languages[preview.dataset.lang];
-if (grammar && CSS.highlights) {
-  // After the next paint, so tokenizing never holds up the first one.
-  requestAnimationFrame(() => setTimeout(() => highlight(preview, prism, grammar)));
+if (preview && CSS.highlights) {
+  const nodes = textNodes(preview);
+  tokenize(nodes.map((node) => node.data).join(''), preview.dataset.lang).then(
+    (result) => result && register(nodes, result),
+  );
 }
