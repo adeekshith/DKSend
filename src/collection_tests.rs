@@ -500,7 +500,7 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
     )));
     assert!(
         html.contains(&format!(
-            "<pre id=\"curl-command\">curl -fLOJ '{zip_url}'</pre>"
+            "<pre id=\"curl-command\" tabindex=\"0\">curl -fLOJ '{zip_url}'</pre>"
         )),
         "{html}"
     );
