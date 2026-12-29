@@ -2,8 +2,8 @@
 // its delete token, its page, JSON and zip, deleting it, expiry and cleanup,
 // the shared code namespace and the rate limit's Retry-After.
 
-use super::api_tests::{expire, get, put, request, send, share, Reply, BROWSER, CURL, JSON};
-use super::media::tests::{inline_samples, PNG_1X1};
+use super::api_tests::{BROWSER, CURL, JSON, Reply, expire, get, put, request, send, share};
+use super::media::tests::{PNG_1X1, inline_samples};
 use super::tests::{stored_file_count, test_app, test_config, test_state};
 use super::*;
 use axum::body::Bytes;
@@ -15,7 +15,11 @@ const ELF: &[u8] = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03
 // Creates a collection with `query` (e.g. "?expires=1h") and returns its code
 // and delete token
 pub(crate) async fn collect(app: &Router, query: &str) -> (String, String) {
-    let reply = send(app, request(Method::POST, &format!("/collections{query}"), &[], "")).await;
+    let reply = send(
+        app,
+        request(Method::POST, &format!("/collections{query}"), &[], ""),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
     let created = reply.json();
     (text(&created["code"]), text(&created["delete_token"]))
@@ -24,23 +28,35 @@ pub(crate) async fn collect(app: &Router, query: &str) -> (String, String) {
 pub(crate) async fn expire_collection(state: &AppState, code: &str) {
     let past = (Utc::now() - ChronoDuration::minutes(1)).to_rfc3339();
     for table in ["collections", "uploads"] {
-        let column = if table == "collections" { "code" } else { "collection" };
-        sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET expires_at = ? WHERE {column} = ?")))
-            .bind(&past)
-            .bind(code)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        let column = if table == "collections" {
+            "code"
+        } else {
+            "collection"
+        };
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET expires_at = ? WHERE {column} = ?"
+        )))
+        .bind(&past)
+        .bind(code)
+        .execute(&state.pool)
+        .await
+        .unwrap();
     }
 }
 
 fn text(value: &Value) -> String {
-    value.as_str().unwrap_or_else(|| panic!("{value} is not a string")).to_string()
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("{value} is not a string"))
+        .to_string()
 }
 
 fn join_request(collection: &str, token: Option<&str>, name: &str, body: &[u8]) -> Request<Body> {
-    let mut request = Request::put(format!("/?name={}&collection={collection}", urlencoding::encode(name)))
-        .header("content-length", body.len().to_string());
+    let mut request = Request::put(format!(
+        "/?name={}&collection={collection}",
+        urlencoding::encode(name)
+    ))
+    .header("content-length", body.len().to_string());
     if let Some(token) = token {
         request = request.header("x-collection-token", token);
     }
@@ -50,7 +66,12 @@ fn join_request(collection: &str, token: Option<&str>, name: &str, body: &[u8]) 
 // Uploads `body` as `name` into the collection and returns the upload reply
 async fn join(app: &Router, collection: &str, token: &str, name: &str, body: &[u8]) -> Value {
     let reply = send(app, join_request(collection, Some(token), name, body)).await;
-    assert_eq!(reply.status, StatusCode::CREATED, "{name}: {}", reply.text());
+    assert_eq!(
+        reply.status,
+        StatusCode::CREATED,
+        "{name}: {}",
+        reply.text()
+    );
     reply.json()
 }
 
@@ -61,7 +82,12 @@ async fn listing(app: &Router, code: &str) -> Value {
 }
 
 fn names(listing: &Value) -> Vec<String> {
-    listing["files"].as_array().unwrap().iter().map(|file| text(&file["filename"])).collect()
+    listing["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| text(&file["filename"]))
+        .collect()
 }
 
 async fn download_all(app: &Router, code: &str) -> Reply {
@@ -71,11 +97,15 @@ async fn download_all(app: &Router, code: &str) -> Reply {
 }
 
 fn unzip(reply: &Reply) -> ::zip::ZipArchive<std::io::Cursor<Bytes>> {
-    ::zip::ZipArchive::new(std::io::Cursor::new(reply.body.clone())).expect("a zip the zip crate reads")
+    ::zip::ZipArchive::new(std::io::Cursor::new(reply.body.clone()))
+        .expect("a zip the zip crate reads")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn locked(state: &AppState) -> Router {
@@ -99,12 +129,24 @@ async fn a_collection_is_created_with_links_a_token_and_the_default_expiry() {
     assert_eq!(created["success"], true);
     assert!((6..=8).contains(&code.len()), "{code}");
     assert_eq!(created["page_url"], format!("http://localhost:3000/{code}"));
-    assert_eq!(created["zip_url"], format!("http://localhost:3000/zip/{code}"));
-    assert_eq!(created["delete_url"], format!("http://localhost:3000/delete/{code}?token={token}"));
-    assert!(token.len() == 32 && token.chars().all(|ch| ch.is_ascii_alphanumeric()), "{token}");
+    assert_eq!(
+        created["zip_url"],
+        format!("http://localhost:3000/zip/{code}")
+    );
+    assert_eq!(
+        created["delete_url"],
+        format!("http://localhost:3000/delete/{code}?token={token}")
+    );
+    assert!(
+        token.len() == 32 && token.chars().all(|ch| ch.is_ascii_alphanumeric()),
+        "{token}"
+    );
     assert_eq!(created["warning"], Value::Null);
     let lifetime = created["expires_in_seconds"].as_i64().unwrap();
-    assert!((3595..=3600).contains(&lifetime), "DEFAULT_EXPIRY is 1h in tests: {lifetime}");
+    assert!(
+        (3595..=3600).contains(&lifetime),
+        "DEFAULT_EXPIRY is 1h in tests: {lifetime}"
+    );
     assert_eq!(reply.header(header::LOCATION), created["page_url"].as_str());
 
     let info = listing(&app, &code).await;
@@ -123,17 +165,42 @@ async fn a_collections_expiry_is_parsed_and_clamped_like_an_uploads() {
         ("10m", 600, None),
         ("2h", 7200, None),
         ("1m", 300, Some("Expiry was below minimum; adjusted to 5m.")),
-        ("30d", 86400, Some("Expiry exceeded maximum; adjusted to 1d.")),
+        (
+            "30d",
+            86400,
+            Some("Expiry exceeded maximum; adjusted to 1d."),
+        ),
     ] {
-        let reply = send(&app, request(Method::POST, &format!("/collections?expires={expires}"), &[], "")).await;
+        let reply = send(
+            &app,
+            request(
+                Method::POST,
+                &format!("/collections?expires={expires}"),
+                &[],
+                "",
+            ),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::CREATED, "{expires}");
         let created = reply.json();
         let seconds = created["expires_in_seconds"].as_i64().unwrap();
-        assert!((lifetime - 5..=lifetime).contains(&seconds), "{expires}: {seconds}");
+        assert!(
+            (lifetime - 5..=lifetime).contains(&seconds),
+            "{expires}: {seconds}"
+        );
         assert_eq!(created["warning"].as_str(), warning, "{expires}");
     }
     for expires in ["soon", "5w", "%E2%80%AE1h"] {
-        let reply = send(&app, request(Method::POST, &format!("/collections?expires={expires}"), &[], "")).await;
+        let reply = send(
+            &app,
+            request(
+                Method::POST,
+                &format!("/collections?expires={expires}"),
+                &[],
+                "",
+            ),
+        )
+        .await;
         reply.assert_json_error(StatusCode::BAD_REQUEST, "EXPIRY_INVALID");
     }
 }
@@ -144,13 +211,25 @@ async fn creating_a_collection_needs_the_upload_token_when_the_server_has_one() 
     let state = test_state(tmp.path()).await;
     let app = locked(&state);
 
-    for headers in [vec![], vec![("x-upload-token", "wrong")], vec![("authorization", "Bearer wrong")]] {
+    for headers in [
+        vec![],
+        vec![("x-upload-token", "wrong")],
+        vec![("authorization", "Bearer wrong")],
+    ] {
         let reply = send(&app, request(Method::POST, "/collections", &headers, "")).await;
         reply.assert_json_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
     }
-    for headers in [vec![("x-upload-token", "secret")], vec![("authorization", "Bearer secret")]] {
+    for headers in [
+        vec![("x-upload-token", "secret")],
+        vec![("authorization", "Bearer secret")],
+    ] {
         let reply = send(&app, request(Method::POST, "/collections", &headers, "")).await;
-        assert_eq!(reply.status, StatusCode::CREATED, "{headers:?}: {}", reply.text());
+        assert_eq!(
+            reply.status,
+            StatusCode::CREATED,
+            "{headers:?}: {}",
+            reply.text()
+        );
     }
 }
 
@@ -165,7 +244,13 @@ async fn only_the_collections_own_delete_token_adds_a_file_to_it() {
     let (_, other_token) = collect(&app, "").await;
     let (_, file_token) = upload_for_delete_token(&app).await;
 
-    for proof in [None, Some("wrong"), Some(other_token.as_str()), Some(file_token.as_str()), Some("")] {
+    for proof in [
+        None,
+        Some("wrong"),
+        Some(other_token.as_str()),
+        Some(file_token.as_str()),
+        Some(""),
+    ] {
         let reply = send(&app, join_request(&code, proof, "a.txt", b"hello")).await;
         reply.assert_json_error(StatusCode::FORBIDDEN, "FORBIDDEN");
     }
@@ -175,9 +260,17 @@ async fn only_the_collections_own_delete_token_adds_a_file_to_it() {
         .unwrap();
     let reply = send(&app, plain).await;
     reply.assert_not_json_error(StatusCode::FORBIDDEN, Some("text/plain"));
-    let reply = send(&app, join_request("nope42", Some(&token), "a.txt", b"hello")).await;
+    let reply = send(
+        &app,
+        join_request("nope42", Some(&token), "a.txt", b"hello"),
+    )
+    .await;
     reply.assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
-    assert_eq!(stored_file_count(&state), 1, "only the standalone file was stored");
+    assert_eq!(
+        stored_file_count(&state),
+        1,
+        "only the standalone file was stored"
+    );
     assert_eq!(names(&listing(&app, &code).await), Vec::<String>::new());
 
     let joined = join(&app, &code, &token, "a.txt", b"hello").await;
@@ -189,7 +282,10 @@ async fn only_the_collections_own_delete_token_adds_a_file_to_it() {
 async fn upload_for_delete_token(app: &Router) -> (String, String) {
     let reply = send(app, put("/?name=alone.txt", "alone")).await;
     assert_eq!(reply.status, StatusCode::CREATED);
-    (text(&reply.json()["code"]), text(&reply.json()["delete_token"]))
+    (
+        text(&reply.json()["code"]),
+        text(&reply.json()["delete_token"]),
+    )
 }
 
 #[tokio::test]
@@ -208,7 +304,11 @@ async fn a_file_in_a_collection_expires_with_it_whatever_it_asks() {
         .unwrap();
     let reply = send(&app, request).await;
     assert_eq!(reply.status, StatusCode::CREATED);
-    assert_eq!(reply.json()["expires_at"], expires_at, "?expires= is not read for a member");
+    assert_eq!(
+        reply.json()["expires_at"],
+        expires_at,
+        "?expires= is not read for a member"
+    );
     assert_eq!(reply.json()["warning"], Value::Null);
 }
 
@@ -222,7 +322,9 @@ async fn joining_still_needs_the_upload_token_when_the_server_has_one() {
     let reply = send(&app, join_request(&code, Some(&token), "a.txt", b"hello")).await;
     reply.assert_json_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
     let mut request = join_request(&code, Some(&token), "a.txt", b"hello");
-    request.headers_mut().insert("x-upload-token", "secret".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-upload-token", "secret".parse().unwrap());
     assert_eq!(send(&app, request).await.status, StatusCode::CREATED);
 }
 
@@ -236,10 +338,17 @@ async fn a_failed_file_does_not_block_the_next() {
     let reply = send(&app, join_request(&code, Some(&token), "empty.txt", b"")).await;
     reply.assert_json_error(StatusCode::BAD_REQUEST, "FILE_EMPTY");
     let too_large = vec![0; 1024 * 1024 + 1];
-    let reply = send(&app, join_request(&code, Some(&token), "huge.bin", &too_large)).await;
+    let reply = send(
+        &app,
+        join_request(&code, Some(&token), "huge.bin", &too_large),
+    )
+    .await;
     reply.assert_json_error(StatusCode::PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE");
     join(&app, &code, &token, "last.txt", b"last").await;
-    assert_eq!(names(&listing(&app, &code).await), ["first.txt", "last.txt"]);
+    assert_eq!(
+        names(&listing(&app, &code).await),
+        ["first.txt", "last.txt"]
+    );
 }
 
 #[tokio::test]
@@ -283,7 +392,12 @@ async fn a_collection_deleted_while_a_file_streams_in_refuses_it() {
         chunks.send(Ok(Bytes::from(chunk))).await.unwrap();
     }
     let delete = format!("/{code}?token={token}");
-    assert_eq!(send(&app, request(Method::DELETE, &delete, &[], "")).await.status, StatusCode::OK);
+    assert_eq!(
+        send(&app, request(Method::DELETE, &delete, &[], ""))
+            .await
+            .status,
+        StatusCode::OK
+    );
     drop(chunks);
 
     let reply = upload.await.unwrap();
@@ -298,7 +412,11 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
     let tmp = tempfile::tempdir().unwrap();
     let app = test_app(test_state(tmp.path()).await);
     let (code, token) = collect(&app, "").await;
-    let pdf = inline_samples().into_iter().find(|(name, _, _)| *name == "doc.pdf").unwrap().1;
+    let pdf = inline_samples()
+        .into_iter()
+        .find(|(name, _, _)| *name == "doc.pdf")
+        .unwrap()
+        .1;
     let mut files = Vec::new();
     for (name, body) in [
         ("pixel.png", PNG_1X1),
@@ -307,7 +425,10 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
         ("tool", ELF),
         ("<b>bold</b>.md", b"# hi".as_slice()),
     ] {
-        files.push((name, text(&join(&app, &code, &token, name, body).await["code"])));
+        files.push((
+            name,
+            text(&join(&app, &code, &token, name, body).await["code"]),
+        ));
     }
 
     let reply = send(&app, get(&format!("/{code}"), BROWSER)).await;
@@ -316,10 +437,20 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
     let html = reply.text();
     let total = human_size((PNG_1X1.len() + pdf.len() + 5 + ELF.len() + 4) as u64);
     assert!(html.contains("<h2>5 files</h2>"), "{html}");
-    assert!(html.contains(&format!(r#"<span class="meta-fact">{total}</span>&nbsp;· "#)), "{html}");
-    assert!(html.contains("<span class=\"meta-fact expiry\">expires in 59 minutes</span>"), "{html}");
+    assert!(
+        html.contains(&format!(
+            r#"<span class="meta-fact">{total}</span>&nbsp;· "#
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"meta-fact expiry\">expires in 59 minutes</span>"),
+        "{html}"
+    );
     let zip_url = format!("http://localhost:3000/zip/{code}");
-    assert!(html.contains(&format!(r#"<a class="btn btn-primary" href="{zip_url}">Download all (.zip)</a>"#)));
+    assert!(html.contains(&format!(
+        r#"<a class="btn btn-primary" href="{zip_url}">Download all (.zip)</a>"#
+    )));
     assert_eq!(html.matches("<li>").count(), 5);
 
     let png = &files[0].1;
@@ -328,10 +459,20 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
         r#"<img class="tile-face" src="/raw/{png}/pixel.png?inline=1" alt="" width="160" height="160" loading="lazy" decoding="async">"#
     );
     assert!(thumbnail.contains(&img), "{thumbnail}");
-    assert!(thumbnail.contains(r#"<span class="tile-name">pixel.png</span>"#), "{thumbnail}");
-    let size = format!(r#"<span class="tile-size">{}</span>"#, human_size(PNG_1X1.len() as u64));
+    assert!(
+        thumbnail.contains(r#"<span class="tile-name">pixel.png</span>"#),
+        "{thumbnail}"
+    );
+    let size = format!(
+        r#"<span class="tile-size">{}</span>"#,
+        human_size(PNG_1X1.len() as u64)
+    );
     assert!(thumbnail.contains(&size), "{thumbnail}");
-    assert_eq!(html.matches("<img").count(), 1, "only the image gets a thumbnail");
+    assert_eq!(
+        html.matches("<img").count(),
+        1,
+        "only the image gets a thumbnail"
+    );
     for ((_, file), (path, kind)) in files[1..].iter().zip([
         ("doc.pdf", "PDF document"),
         ("notes.txt", "TXT file"),
@@ -339,25 +480,45 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
         ("%3Cb%3Ebold%3C%2Fb%3E.md", "MD file"),
     ]) {
         let tile = tile(&html, &format!("/{file}/{path}"));
-        assert!(tile.contains(&format!(r#"<span class="tile-face tile-kind">{kind}</span>"#)), "{tile}");
+        assert!(
+            tile.contains(&format!(
+                r#"<span class="tile-face tile-kind">{kind}</span>"#
+            )),
+            "{tile}"
+        );
     }
-    assert!(html.contains(r#"<span class="tile-name">&#60;b&#62;bold&#60;/b&#62;.md</span>"#), "{html}");
+    assert!(
+        html.contains(r#"<span class="tile-name">&#60;b&#62;bold&#60;/b&#62;.md</span>"#),
+        "{html}"
+    );
     assert!(!html.contains("<b>bold"), "names are escaped");
 
     assert!(html.contains(r#"<details class="share">"#), "folded away");
     assert!(html.contains(&format!(r#"data-qr="http://localhost:3000/{code}""#)));
-    assert!(html.contains(&format!(r#"<input type="text" readonly value="http://localhost:3000/{code}">"#)));
-    assert!(html.contains(&format!("<pre id=\"curl-command\">curl -fLOJ '{zip_url}'</pre>")), "{html}");
+    assert!(html.contains(&format!(
+        r#"<input type="text" readonly value="http://localhost:3000/{code}">"#
+    )));
+    assert!(
+        html.contains(&format!(
+            "<pre id=\"curl-command\">curl -fLOJ '{zip_url}'</pre>"
+        )),
+        "{html}"
+    );
     assert!(html.contains(&format!(r#"<meta property="og:title" content="5 files">"#)));
     for script in ["<script>", " style=\"", "<iframe"] {
-        assert!(!html.contains(script), "no inline {script}, for a strict CSP");
+        assert!(
+            !html.contains(script),
+            "no inline {script}, for a strict CSP"
+        );
     }
 }
 
 // The grid item that links to `href`
 fn tile<'a>(html: &'a str, href: &str) -> &'a str {
     let link = format!(r#"<a class="tile" href="{href}" title="#);
-    let start = html.find(&link).unwrap_or_else(|| panic!("no tile links to {href}"));
+    let start = html
+        .find(&link)
+        .unwrap_or_else(|| panic!("no tile links to {href}"));
     &html[start..start + html[start..].find("</li>").unwrap()]
 }
 
@@ -370,9 +531,16 @@ async fn a_collections_code_with_a_name_after_it_redirects_to_its_page() {
 
     let reply = send(&app, get(&format!("/{code}/whatever.txt"), BROWSER)).await;
     assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(reply.header(header::LOCATION), Some(format!("http://localhost:3000/{code}").as_str()));
+    assert_eq!(
+        reply.header(header::LOCATION),
+        Some(format!("http://localhost:3000/{code}").as_str())
+    );
     let reply = send(&app, get(&format!("/{code}/whatever.txt"), JSON)).await;
-    assert_eq!(names(&reply.json()), ["a.txt"], "JSON clients get no redirect");
+    assert_eq!(
+        names(&reply.json()),
+        ["a.txt"],
+        "JSON clients get no redirect"
+    );
 }
 
 #[tokio::test]
@@ -382,11 +550,17 @@ async fn the_collection_json_lists_each_file_as_its_own_lookup_does() {
     let (code, token) = collect(&app, "?expires=2h").await;
     let mut codes = Vec::new();
     for name in ["b.txt", "a.txt", "c d.txt"] {
-        codes.push(text(&join(&app, &code, &token, name, name.as_bytes()).await["code"]));
+        codes.push(text(
+            &join(&app, &code, &token, name, name.as_bytes()).await["code"],
+        ));
     }
 
     let info = listing(&app, &code).await;
-    assert_eq!(names(&info), ["b.txt", "a.txt", "c d.txt"], "in the order they joined");
+    assert_eq!(
+        names(&info),
+        ["b.txt", "a.txt", "c d.txt"],
+        "in the order they joined"
+    );
     assert_eq!(info["page_url"], format!("http://localhost:3000/{code}"));
     assert_eq!(info["zip_url"], format!("http://localhost:3000/zip/{code}"));
     let without_countdown = |mut value: Value| {
@@ -409,7 +583,10 @@ fn images_over_the_preview_cap_get_no_thumbnail() {
         delete_token: String::new(),
     };
     let png = media::sniff(PNG_1X1);
-    for (size, thumbnail) in [(MAX_IMAGE_PREVIEW_BYTES, true), (MAX_IMAGE_PREVIEW_BYTES + 1, false)] {
+    for (size, thumbnail) in [
+        (MAX_IMAGE_PREVIEW_BYTES, true),
+        (MAX_IMAGE_PREVIEW_BYTES + 1, false),
+    ] {
         let file = UploadRecord {
             code: "img123".to_string(),
             original_filename: "big.png".to_string(),
@@ -423,7 +600,10 @@ fn images_over_the_preview_cap_get_no_thumbnail() {
         };
         let html = render_collection_page(&collection, &[file], &[png], "http://x", &config);
         assert_eq!(html.contains("<img"), thumbnail, "{size} bytes");
-        assert_eq!(html.contains(r#"<span class="tile-face tile-kind">PNG image</span>"#), !thumbnail);
+        assert_eq!(
+            html.contains(r#"<span class="tile-face tile-kind">PNG image</span>"#),
+            !thumbnail
+        );
     }
 }
 
@@ -453,7 +633,9 @@ async fn download_all_zips_every_file_under_a_safe_unique_name() {
     let tmp = tempfile::tempdir().unwrap();
     let app = test_app(test_state(tmp.path()).await);
     let (code, token) = collect(&app, "").await;
-    let big: Vec<u8> = (0..300_000u32).map(|index| (index * 7 % 251) as u8).collect();
+    let big: Vec<u8> = (0..300_000u32)
+        .map(|index| (index * 7 % 251) as u8)
+        .collect();
     let uploads: [(&str, &[u8], &str); 8] = [
         ("a.jpg", b"one", "a.jpg"),
         ("a.jpg", b"two", "a (2).jpg"),
@@ -472,20 +654,38 @@ async fn download_all_zips_every_file_under_a_safe_unique_name() {
     let reply = download_all(&app, &code).await;
     assert_eq!(reply.media_type(), Some("application/zip"));
     let disposition = format!("attachment; filename=\"{code}.zip\"; filename*=UTF-8''{code}.zip");
-    assert_eq!(reply.header(header::CONTENT_DISPOSITION), Some(disposition.as_str()));
-    assert_eq!(reply.header(header::CONTENT_LENGTH), Some(reply.body.len().to_string().as_str()));
-    assert_eq!(reply.header(header::CACHE_CONTROL), Some("private, max-age=0"));
+    assert_eq!(
+        reply.header(header::CONTENT_DISPOSITION),
+        Some(disposition.as_str())
+    );
+    assert_eq!(
+        reply.header(header::CONTENT_LENGTH),
+        Some(reply.body.len().to_string().as_str())
+    );
+    assert_eq!(
+        reply.header(header::CACHE_CONTROL),
+        Some("private, max-age=0")
+    );
 
     let mut zip = unzip(&reply);
     assert_eq!(zip.len(), uploads.len());
     for (index, ((_, body, entry), hash)) in uploads.iter().zip(&hashes).enumerate() {
         let mut file = zip.by_index(index).unwrap();
         assert_eq!(file.name().unwrap(), *entry);
-        assert_eq!(file.compression(), ::zip::CompressionMethod::Stored, "{entry}");
+        assert_eq!(
+            file.compression(),
+            ::zip::CompressionMethod::Stored,
+            "{entry}"
+        );
         let mut contents = Vec::new();
-        file.read_to_end(&mut contents).unwrap_or_else(|err| panic!("{entry}: {err} (CRC checked here)"));
+        file.read_to_end(&mut contents)
+            .unwrap_or_else(|err| panic!("{entry}: {err} (CRC checked here)"));
         assert_eq!(&contents, body, "{entry}");
-        assert_eq!(&sha256_hex(&contents), hash, "{entry} matches its upload's SHA-256");
+        assert_eq!(
+            &sha256_hex(&contents),
+            hash,
+            "{entry} matches its upload's SHA-256"
+        );
     }
 }
 
@@ -497,10 +697,17 @@ async fn download_all_answers_head_with_the_length_and_no_body() {
     join(&app, &code, &token, "a.txt", b"hello").await;
     let length = download_all(&app, &code).await.body.len();
 
-    let reply = send(&app, request(Method::HEAD, &format!("/zip/{code}"), &[], "")).await;
+    let reply = send(
+        &app,
+        request(Method::HEAD, &format!("/zip/{code}"), &[], ""),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.body.is_empty());
-    assert_eq!(reply.header(header::CONTENT_LENGTH), Some(length.to_string().as_str()));
+    assert_eq!(
+        reply.header(header::CONTENT_LENGTH),
+        Some(length.to_string().as_str())
+    );
 }
 
 #[tokio::test]
@@ -509,7 +716,14 @@ async fn download_all_spends_one_lookup_however_many_files() {
     let mut state = test_state(tmp.path()).await;
     let (code, token) = collect(&test_app(state.clone()), "").await;
     for index in 0..5 {
-        join(&test_app(state.clone()), &code, &token, &format!("{index}.txt"), b"x").await;
+        join(
+            &test_app(state.clone()),
+            &code,
+            &token,
+            &format!("{index}.txt"),
+            b"x",
+        )
+        .await;
     }
     state.lookup_limiter = RateLimiter::new(2);
     let app = test_app(state);
@@ -528,7 +742,16 @@ async fn only_a_collection_has_a_zip() {
     let app = test_app(state.clone());
     let file = share(&app, "a.txt", b"hello").await;
     let (deleted, token) = collect(&app, "").await;
-    send(&app, request(Method::DELETE, &format!("/{deleted}?token={token}"), &[], "")).await;
+    send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/{deleted}?token={token}"),
+            &[],
+            "",
+        ),
+    )
+    .await;
 
     for code in [file.as_str(), deleted.as_str(), "nope42"] {
         let reply = send(&app, get(&format!("/zip/{code}"), JSON)).await;
@@ -544,18 +767,34 @@ async fn filled(app: &Router, count: usize) -> (String, String, Vec<(String, Str
     let (code, token) = collect(app, "").await;
     let mut files = Vec::new();
     for index in 0..count {
-        let joined = join(app, &code, &token, &format!("{index}.txt"), format!("file {index}").as_bytes()).await;
+        let joined = join(
+            app,
+            &code,
+            &token,
+            &format!("{index}.txt"),
+            format!("file {index}").as_bytes(),
+        )
+        .await;
         files.push((text(&joined["code"]), text(&joined["delete_token"])));
     }
     (code, token, files)
 }
 
 async fn assert_gone(app: &Router, state: &AppState, code: &str, files: &[(String, String)]) {
-    send(app, get(&format!("/{code}"), JSON)).await.assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
-    send(app, get(&format!("/zip/{code}"), JSON)).await.assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
+    send(app, get(&format!("/{code}"), JSON))
+        .await
+        .assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
+    send(app, get(&format!("/zip/{code}"), JSON))
+        .await
+        .assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
     for (file, _) in files {
-        send(app, get(&format!("/{file}"), JSON)).await.assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
-        assert!(!upload_file_path(&state.config, file).exists(), "{file} is off the disk");
+        send(app, get(&format!("/{file}"), JSON))
+            .await
+            .assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
+        assert!(
+            !upload_file_path(&state.config, file).exists(),
+            "{file} is off the disk"
+        );
     }
 }
 
@@ -570,20 +809,48 @@ async fn the_collections_token_deletes_every_file_in_it() {
         let (code, token, files) = filled(&app, 3).await;
         let uri = path.replace("{code}", &code);
         for wrong in ["wrong", files[0].1.as_str(), standalone.as_str()] {
-            let reply = send(&app, request(Method::DELETE, &format!("{uri}?token={wrong}"), &[], "")).await;
+            let reply = send(
+                &app,
+                request(Method::DELETE, &format!("{uri}?token={wrong}"), &[], ""),
+            )
+            .await;
             reply.assert_json_error(StatusCode::FORBIDDEN, "FORBIDDEN");
         }
-        assert_eq!(names(&listing(&app, &code).await).len(), 3, "nothing deleted yet");
+        assert_eq!(
+            names(&listing(&app, &code).await).len(),
+            3,
+            "nothing deleted yet"
+        );
 
         let bearer = format!("Bearer {token}");
-        let reply = send(&app, request(Method::DELETE, &uri, &[("authorization", bearer.as_str())], "")).await;
+        let reply = send(
+            &app,
+            request(
+                Method::DELETE,
+                &uri,
+                &[("authorization", bearer.as_str())],
+                "",
+            ),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-        assert_eq!(reply.json(), serde_json::json!({ "success": true, "code": code }));
+        assert_eq!(
+            reply.json(),
+            serde_json::json!({ "success": true, "code": code })
+        );
         assert_gone(&app, &state, &code, &files).await;
-        let again = send(&app, request(Method::DELETE, &format!("{uri}?token={token}"), &[], "")).await;
+        let again = send(
+            &app,
+            request(Method::DELETE, &format!("{uri}?token={token}"), &[], ""),
+        )
+        .await;
         again.assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
     }
-    assert_eq!(stored_file_count(&state), 1, "the standalone file is untouched");
+    assert_eq!(
+        stored_file_count(&state),
+        1,
+        "the standalone file is untouched"
+    );
 }
 
 #[tokio::test]
@@ -599,11 +866,20 @@ async fn the_delete_page_confirms_before_deleting_every_file() {
     assert_eq!(reply.status, StatusCode::OK);
     let html = reply.text();
     assert!(html.contains("<h2>3 files</h2>"), "{html}");
-    assert!(html.contains(&format!("<p>{}</p>", human_size(18))), "{html}");
+    assert!(
+        html.contains(&format!("<p>{}</p>", human_size(18))),
+        "{html}"
+    );
     assert!(html.contains("Deleting all of these files cannot be undone."));
     assert!(html.contains(">Delete all files</button>"));
-    assert!(html.contains(&format!(r#"<input type="hidden" name="token" value="{token}">"#)));
-    assert_eq!(names(&listing(&app, &code).await).len(), 3, "opening the page deletes nothing");
+    assert!(html.contains(&format!(
+        r#"<input type="hidden" name="token" value="{token}">"#
+    )));
+    assert_eq!(
+        names(&listing(&app, &code).await).len(),
+        3,
+        "opening the page deletes nothing"
+    );
 
     let form = Request::post(format!("/delete/{code}"))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -623,13 +899,28 @@ async fn deleting_one_file_drops_it_from_its_collection() {
     let (code, _, files) = filled(&app, 3).await;
 
     let (file, file_token) = &files[1];
-    let reply = send(&app, request(Method::DELETE, &format!("/{file}?token={file_token}"), &[], "")).await;
+    let reply = send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/{file}?token={file_token}"),
+            &[],
+            "",
+        ),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(names(&listing(&app, &code).await), ["0.txt", "2.txt"]);
     let html = page_of(&app, &code).await;
-    assert!(html.contains("<h2>2 files</h2>") && !html.contains("1.txt"), "{html}");
+    assert!(
+        html.contains("<h2>2 files</h2>") && !html.contains("1.txt"),
+        "{html}"
+    );
     let zip = unzip(&download_all(&app, &code).await);
-    let entries: Vec<String> = zip.file_names().map(|name| name.unwrap().into_owned()).collect();
+    let entries: Vec<String> = zip
+        .file_names()
+        .map(|name| name.unwrap().into_owned())
+        .collect();
     assert_eq!(entries, ["0.txt", "2.txt"]);
 }
 
@@ -644,16 +935,27 @@ async fn an_expired_collection_is_gone_like_an_expired_file() {
     expire(&state, &file).await;
 
     for target in [code.as_str(), file.as_str()] {
-        send(&app, get(&format!("/{target}"), JSON)).await.assert_json_error(StatusCode::GONE, "EXPIRED");
+        send(&app, get(&format!("/{target}"), JSON))
+            .await
+            .assert_json_error(StatusCode::GONE, "EXPIRED");
         let reply = send(&app, get(&format!("/{target}"), BROWSER)).await;
         reply.assert_not_json_error(StatusCode::GONE, Some("text/html"));
     }
-    assert!(send(&app, get(&format!("/{code}"), BROWSER)).await.text().contains("These files are no longer available."));
-    send(&app, get(&format!("/zip/{code}"), JSON)).await.assert_json_error(StatusCode::GONE, "EXPIRED");
+    assert!(
+        send(&app, get(&format!("/{code}"), BROWSER))
+            .await
+            .text()
+            .contains("These files are no longer available.")
+    );
+    send(&app, get(&format!("/zip/{code}"), JSON))
+        .await
+        .assert_json_error(StatusCode::GONE, "EXPIRED");
     let reply = send(&app, get(&format!("/zip/{code}"), CURL)).await;
     reply.assert_not_json_error(StatusCode::GONE, Some("text/plain"));
     for (member, _) in &files {
-        send(&app, get(&format!("/{member}"), JSON)).await.assert_json_error(StatusCode::GONE, "EXPIRED");
+        send(&app, get(&format!("/{member}"), JSON))
+            .await
+            .assert_json_error(StatusCode::GONE, "EXPIRED");
     }
 }
 
@@ -668,10 +970,23 @@ async fn cleanup_removes_expired_collections_and_long_empty_ones_with_their_file
     let (fresh_empty, _) = collect(&app, "").await;
     let (emptied, _, emptied_files) = filled(&app, 1).await;
     let (file, file_token) = &emptied_files[0];
-    send(&app, request(Method::DELETE, &format!("/{file}?token={file_token}"), &[], "")).await;
+    send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/{file}?token={file_token}"),
+            &[],
+            "",
+        ),
+    )
+    .await;
     let (never_filled, _) = collect(&app, "").await;
     let (old_but_full, _, old_files) = filled(&app, 1).await;
-    for code in [emptied.as_str(), never_filled.as_str(), old_but_full.as_str()] {
+    for code in [
+        emptied.as_str(),
+        never_filled.as_str(),
+        old_but_full.as_str(),
+    ] {
         sqlx::query("UPDATE collections SET created_at = ? WHERE code = ?")
             .bind((Utc::now() - ChronoDuration::minutes(61)).to_rfc3339())
             .bind(code)
@@ -684,10 +999,20 @@ async fn cleanup_removes_expired_collections_and_long_empty_ones_with_their_file
 
     assert_gone(&app, &state, &expired, &expired_files).await;
     for gone in [emptied.as_str(), never_filled.as_str()] {
-        send(&app, get(&format!("/{gone}"), JSON)).await.assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
+        send(&app, get(&format!("/{gone}"), JSON))
+            .await
+            .assert_json_error(StatusCode::NOT_FOUND, "NOT_FOUND");
     }
-    for (kept, files) in [(&live, &live_files), (&fresh_empty, &Vec::new()), (&old_but_full, &old_files)] {
-        assert_eq!(names(&listing(&app, kept).await).len(), files.len(), "{kept} stays");
+    for (kept, files) in [
+        (&live, &live_files),
+        (&fresh_empty, &Vec::new()),
+        (&old_but_full, &old_files),
+    ] {
+        assert_eq!(
+            names(&listing(&app, kept).await).len(),
+            files.len(),
+            "{kept} stays"
+        );
         for (file, _) in files {
             assert!(upload_file_path(&state.config, file).exists());
         }
@@ -708,18 +1033,32 @@ async fn files_and_collections_never_share_a_code() {
     let now = Utc::now().to_rfc3339();
     let later = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
     let (free, taken) = CODE_ALPHABET.split_last().unwrap();
-    for (index, code) in taken.iter().map(|byte| (*byte as char).to_string()).enumerate() {
+    for (index, code) in taken
+        .iter()
+        .map(|byte| (*byte as char).to_string())
+        .enumerate()
+    {
         let sql = if index % 2 == 0 {
             "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, created_at, expires_at) VALUES (?1, 'x', '', 1, ?2, ?3)"
         } else {
             "INSERT INTO collections (code, created_at, expires_at, delete_token) VALUES (?1, ?2, ?3, 'token')"
         };
-        sqlx::query(sql).bind(code).bind(&now).bind(&later).execute(&state.pool).await.unwrap();
+        sqlx::query(sql)
+            .bind(code)
+            .bind(&now)
+            .bind(&later)
+            .execute(&state.pool)
+            .await
+            .unwrap();
     }
 
     let reply = send(&app, put("/?name=a.txt", "hello")).await;
     assert_eq!(reply.status, StatusCode::CREATED);
-    assert_eq!(reply.json()["code"], (*free as char).to_string(), "the one code neither table holds");
+    assert_eq!(
+        reply.json()["code"],
+        (*free as char).to_string(),
+        "the one code neither table holds"
+    );
     send(&app, request(Method::POST, "/collections", &[], ""))
         .await
         .assert_json_error(StatusCode::INTERNAL_SERVER_ERROR, "CODE_GENERATION_FAILED");
@@ -737,10 +1076,19 @@ fn the_wait_is_the_time_until_the_bucket_refills_one_request() {
     for _ in 0..20 {
         assert!(limiter.acquire_at("ip", start).is_ok());
     }
-    let seconds = |at: Duration| limiter.acquire_at("ip", start + at).unwrap_err().as_secs_f64();
+    let seconds = |at: Duration| {
+        limiter
+            .acquire_at("ip", start + at)
+            .unwrap_err()
+            .as_secs_f64()
+    };
     assert!((seconds(Duration::ZERO) - 3.0).abs() < 1e-6);
     assert!((seconds(Duration::from_millis(1_500)) - 1.5).abs() < 1e-6);
-    assert!(limiter.acquire_at("ip", start + Duration::from_secs(3)).is_ok());
+    assert!(
+        limiter
+            .acquire_at("ip", start + Duration::from_secs(3))
+            .is_ok()
+    );
     assert!(limiter.acquire_at("other", start).is_ok(), "per key");
 }
 
@@ -752,14 +1100,25 @@ async fn retry_after_says_when_a_request_will_be_allowed() {
     state.lookup_limiter = emptied(120);
     let app = test_app(state);
 
-    for refused in [put("/?name=a.txt", "hello"), request(Method::POST, "/collections", &[], "")] {
+    for refused in [
+        put("/?name=a.txt", "hello"),
+        request(Method::POST, "/collections", &[], ""),
+    ] {
         let refused = send(&app, from_client(refused)).await;
         refused.assert_json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
-        assert_eq!(refused.header(header::RETRY_AFTER), Some("3"), "20 a minute is one every 3 seconds");
+        assert_eq!(
+            refused.header(header::RETRY_AFTER),
+            Some("3"),
+            "20 a minute is one every 3 seconds"
+        );
     }
     let refused = send(&app, from_client(get("/nope42", CURL))).await;
     assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(refused.header(header::RETRY_AFTER), Some("1"), "half a second rounds up to one");
+    assert_eq!(
+        refused.header(header::RETRY_AFTER),
+        Some("1"),
+        "half a second rounds up to one"
+    );
 }
 
 const CLIENT: &str = "1.2.3.4";
@@ -774,7 +1133,9 @@ fn emptied(per_min: u32) -> Option<RateLimiter> {
 }
 
 fn from_client(mut request: Request<Body>) -> Request<Body> {
-    request.extensions_mut().insert(ConnectInfo(SocketAddr::new(CLIENT.parse().unwrap(), 4000)));
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(CLIENT.parse().unwrap(), 4000)));
     request
 }
 
@@ -793,10 +1154,19 @@ async fn the_admin_list_names_the_collection_beside_its_files() {
         .body(Body::from("token=secret"))
         .unwrap();
     let html = send(&app, form).await.text();
-    let in_collection = format!(r#" <span class="admin-collection">in <a href="/{code}">{code}</a></span>"#);
+    let in_collection =
+        format!(r#" <span class="admin-collection">in <a href="/{code}">{code}</a></span>"#);
     assert_eq!(html.matches(&in_collection).count(), 2, "{html}");
     for (file, _) in &files {
-        assert!(html.contains(&format!(r#"<td><a href="/{file}">{file}</a>{in_collection}</td>"#)), "{html}");
+        assert!(
+            html.contains(&format!(
+                r#"<td><a href="/{file}">{file}</a>{in_collection}</td>"#
+            )),
+            "{html}"
+        );
     }
-    assert!(html.contains(&format!(r#"<td><a href="/{alone}">{alone}</a></td>"#)), "{html}");
+    assert!(
+        html.contains(&format!(r#"<td><a href="/{alone}">{alone}</a></td>"#)),
+        "{html}"
+    );
 }

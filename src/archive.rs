@@ -7,7 +7,7 @@
 
 use axum::body::Bytes;
 use chrono::{DateTime, Datelike, Timelike, Utc};
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -56,7 +56,10 @@ impl Archive {
             central.extend(central_header(&entry, offset));
             offset += local.len() as u64 + entry.size;
             parts.push(Part::Bytes(local));
-            parts.push(Part::File { path: entry.path, size: entry.size });
+            parts.push(Part::File {
+                path: entry.path,
+                size: entry.size,
+            });
         }
         let central_len = central.len() as u64;
         central.extend(end_records(count, offset, central_len));
@@ -80,22 +83,28 @@ impl Archive {
 // The file's first `size` bytes, a chunk at a time. A file shorter than its
 // recorded size fails the stream instead of shifting every later offset.
 fn file_chunks(path: PathBuf, size: u64) -> impl Stream<Item = io::Result<Bytes>> + Send {
-    stream::try_unfold((path, None::<File>, size), |(path, file, left)| async move {
-        if left == 0 {
-            return Ok(None);
-        }
-        let mut file = match file {
-            Some(file) => file,
-            None => File::open(&path).await?,
-        };
-        let mut chunk = vec![0; left.min(CHUNK) as usize];
-        let read = file.read(&mut chunk).await?;
-        if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        chunk.truncate(read);
-        Ok(Some((Bytes::from(chunk), (path, Some(file), left - read as u64))))
-    })
+    stream::try_unfold(
+        (path, None::<File>, size),
+        |(path, file, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let mut file = match file {
+                Some(file) => file,
+                None => File::open(&path).await?,
+            };
+            let mut chunk = vec![0; left.min(CHUNK) as usize];
+            let read = file.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            chunk.truncate(read);
+            Ok(Some((
+                Bytes::from(chunk),
+                (path, Some(file), left - read as u64),
+            )))
+        },
+    )
 }
 
 // Names as they unpack. Path separators become "_" so no entry lands outside
@@ -109,9 +118,19 @@ pub(crate) fn entry_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<S
         .map(|name| {
             let flat: String = name
                 .chars()
-                .map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch })
+                .map(|ch| {
+                    if matches!(ch, '/' | '\\' | ':') {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
                 .collect();
-            let flat = if flat.trim_matches('.').is_empty() { "file".to_string() } else { flat };
+            let flat = if flat.trim_matches('.').is_empty() {
+                "file".to_string()
+            } else {
+                flat
+            };
             let mut candidate = flat.clone();
             let mut copy = 1;
             while !taken.insert(candidate.to_lowercase()) {
@@ -143,7 +162,14 @@ fn local_header(entry: &Entry) -> Vec<u8> {
     let (date, time) = dos_datetime(entry.modified);
     let mut header = Vec::with_capacity(30 + entry.name.len() + extra.len());
     put32(&mut header, 0x0403_4b50);
-    put16(&mut header, if zip64 { VERSION_ZIP64 } else { VERSION_DEFAULT });
+    put16(
+        &mut header,
+        if zip64 {
+            VERSION_ZIP64
+        } else {
+            VERSION_DEFAULT
+        },
+    );
     put16(&mut header, UTF8_NAMES);
     put16(&mut header, 0); // stored
     put16(&mut header, time);
@@ -176,7 +202,14 @@ fn central_header(entry: &Entry, offset: u64) -> Vec<u8> {
     let mut header = Vec::with_capacity(46 + entry.name.len() + extra.len());
     put32(&mut header, 0x0201_4b50);
     put16(&mut header, MADE_BY);
-    put16(&mut header, if overflowed.is_empty() { VERSION_DEFAULT } else { VERSION_ZIP64 });
+    put16(
+        &mut header,
+        if overflowed.is_empty() {
+            VERSION_DEFAULT
+        } else {
+            VERSION_ZIP64
+        },
+    );
     put16(&mut header, UTF8_NAMES);
     put16(&mut header, 0); // stored
     put16(&mut header, time);
@@ -200,7 +233,10 @@ fn central_header(entry: &Entry, offset: u64) -> Vec<u8> {
 // locator when the count, size or offset overflows its field
 fn end_records(count: u64, central_offset: u64, central_len: u64) -> Vec<u8> {
     let mut end = Vec::new();
-    if count >= MAX_ENTRIES_FIELD || central_offset >= ZIP64_THRESHOLD || central_len >= ZIP64_THRESHOLD {
+    if count >= MAX_ENTRIES_FIELD
+        || central_offset >= ZIP64_THRESHOLD
+        || central_len >= ZIP64_THRESHOLD
+    {
         let zip64_end_offset = central_offset + central_len;
         put32(&mut end, 0x0606_4b50);
         put64(&mut end, 44); // the rest of this record
@@ -238,7 +274,8 @@ fn field32(value: u64) -> u32 {
 fn dos_datetime(time: DateTime<Utc>) -> (u16, u16) {
     let year = time.year().clamp(1980, 2107) as u16;
     let date = ((year - 1980) << 9) | ((time.month() as u16) << 5) | time.day() as u16;
-    let clock = ((time.hour() as u16) << 11) | ((time.minute() as u16) << 5) | (time.second() as u16 / 2);
+    let clock =
+        ((time.hour() as u16) << 11) | ((time.minute() as u16) << 5) | (time.second() as u16 / 2);
     (date, clock)
 }
 
@@ -297,14 +334,21 @@ mod tests {
                 start += len;
             }
             assert_eq!(start, archive.len, "the parts add up to the stated length");
-            Virtual { parts, len: start, position: 0 }
+            Virtual {
+                parts,
+                len: start,
+                position: 0,
+            }
         }
     }
 
     impl Read for Virtual {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let after = self.parts.partition_point(|(start, _, _)| *start <= self.position);
-            let Some((start, bytes, len)) = after.checked_sub(1).map(|index| &self.parts[index]) else {
+            let after = self
+                .parts
+                .partition_point(|(start, _, _)| *start <= self.position);
+            let Some((start, bytes, len)) = after.checked_sub(1).map(|index| &self.parts[index])
+            else {
                 return Ok(0);
             };
             if self.position >= start + len {
@@ -313,7 +357,9 @@ mod tests {
             let skip = self.position - start;
             let count = buf.len().min((len - skip) as usize);
             match bytes {
-                Some(bytes) => buf[..count].copy_from_slice(&bytes[skip as usize..skip as usize + count]),
+                Some(bytes) => {
+                    buf[..count].copy_from_slice(&bytes[skip as usize..skip as usize + count])
+                }
                 None => buf[..count].fill(0),
             }
             self.position += count as u64;
@@ -354,11 +400,16 @@ mod tests {
     #[test]
     fn sizes_and_offsets_past_4_gib_move_into_zip64_fields() {
         let sizes = [5 * GIB, 3, ZIP64_THRESHOLD, 2 * GIB];
-        let entries = sizes.iter().enumerate().map(|(index, size)| entry(&format!("f{index}"), *size)).collect();
+        let entries = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| entry(&format!("f{index}"), *size))
+            .collect();
         let archive = Archive::new(entries);
         let offsets = header_offsets(&archive);
 
-        let mut zip = ::zip::ZipArchive::new(Virtual::new(archive)).expect("the zip crate reads it");
+        let mut zip =
+            ::zip::ZipArchive::new(Virtual::new(archive)).expect("the zip crate reads it");
         assert_eq!(zip.len(), sizes.len());
         for (index, size) in sizes.iter().enumerate() {
             let file = zip.by_index_raw(index).unwrap();
@@ -376,38 +427,71 @@ mod tests {
     #[test]
     fn the_32_bit_fields_hold_the_marker_only_where_a_value_overflowed() {
         let archive = Archive::new(vec![entry("big", 5 * GIB), entry("small", 3)]);
-        let Part::Bytes(big_local) = &archive.parts[0] else { panic!() };
+        let Part::Bytes(big_local) = &archive.parts[0] else {
+            panic!()
+        };
         assert_eq!(le32(big_local, 18), u32::MAX, "compressed size");
         assert_eq!(le32(big_local, 22), u32::MAX, "uncompressed size");
-        assert_eq!(&big_local[33..37], [0x01, 0x00, 16, 0], "ZIP64 extra with both sizes");
+        assert_eq!(
+            &big_local[33..37],
+            [0x01, 0x00, 16, 0],
+            "ZIP64 extra with both sizes"
+        );
 
-        let Part::Bytes(small_local) = &archive.parts[2] else { panic!() };
+        let Part::Bytes(small_local) = &archive.parts[2] else {
+            panic!()
+        };
         assert_eq!(le32(small_local, 18), 3);
         assert_eq!(small_local.len(), 30 + "small".len(), "no extra field");
 
-        let Part::Bytes(central) = &archive.parts[4] else { panic!() };
+        let Part::Bytes(central) = &archive.parts[4] else {
+            panic!()
+        };
         let small = 46 + "big".len() + 4 + 16;
         assert_eq!(le32(central, small + 20), 3, "small: size");
-        assert_eq!(le32(central, small + 42), u32::MAX, "small: offset past 4 GiB");
-        assert_eq!(&central[small + 46 + 5..small + 46 + 5 + 4], [0x01, 0x00, 8, 0], "offset only");
+        assert_eq!(
+            le32(central, small + 42),
+            u32::MAX,
+            "small: offset past 4 GiB"
+        );
+        assert_eq!(
+            &central[small + 46 + 5..small + 46 + 5 + 4],
+            [0x01, 0x00, 8, 0],
+            "offset only"
+        );
     }
 
     #[test]
     fn more_than_65534_entries_take_a_zip64_end_record() {
         let count = 70_000;
-        let entries = (0..count).map(|index| entry(&format!("{index}"), 0)).collect();
+        let entries = (0..count)
+            .map(|index| entry(&format!("{index}"), 0))
+            .collect();
         let mut zip = ::zip::ZipArchive::new(Virtual::new(Archive::new(entries))).unwrap();
         assert_eq!(zip.len(), count);
-        assert_eq!(zip.by_index_raw(count - 1).unwrap().name().unwrap(), format!("{}", count - 1));
+        assert_eq!(
+            zip.by_index_raw(count - 1).unwrap().name().unwrap(),
+            format!("{}", count - 1)
+        );
     }
 
     #[test]
     fn a_small_archive_has_no_zip64_records() {
         let archive = Archive::new(vec![entry("a.txt", 3)]);
-        let Part::Bytes(central) = archive.parts.last().unwrap() else { panic!() };
+        let Part::Bytes(central) = archive.parts.last().unwrap() else {
+            panic!()
+        };
         let end = central.len() - 22;
-        assert_eq!(le32(central, end), 0x0605_4b50, "ends with the classic record");
-        assert!(!central.windows(4).any(|window| window == 0x0606_4b50u32.to_le_bytes()));
+        assert_eq!(
+            le32(central, end),
+            0x0605_4b50,
+            "ends with the classic record"
+        );
+        assert!(
+            !central
+                .windows(4)
+                .any(|window| window == 0x0606_4b50u32.to_le_bytes())
+        );
         assert_eq!(central.len(), 46 + "a.txt".len() + 22);
     }
 
@@ -415,13 +499,19 @@ mod tests {
     fn an_empty_archive_is_one_end_record() {
         let archive = Archive::new(Vec::new());
         assert_eq!(archive.len(), 22);
-        assert_eq!(::zip::ZipArchive::new(Virtual::new(archive)).unwrap().len(), 0);
+        assert_eq!(
+            ::zip::ZipArchive::new(Virtual::new(archive)).unwrap().len(),
+            0
+        );
     }
 
     #[test]
     fn dos_time_counts_from_1980_in_two_second_steps() {
         let time = Utc.with_ymd_and_hms(2026, 12, 29, 5, 2, 31).unwrap();
-        assert_eq!(dos_datetime(time), ((46 << 9) | (12 << 5) | 29, (5 << 11) | (2 << 5) | 15));
+        assert_eq!(
+            dos_datetime(time),
+            ((46 << 9) | (12 << 5) | 29, (5 << 11) | (2 << 5) | 15)
+        );
         let early = Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap();
         assert_eq!(dos_datetime(early).0 >> 9, 0, "clamped to 1980");
     }
@@ -429,14 +519,34 @@ mod tests {
     #[test]
     fn names_lose_their_separators_and_duplicates_are_numbered() {
         let names = entry_names([
-            "a.jpg", "a.jpg", "A.JPG", "a (2).jpg", "dir/b.txt", "..\\..\\evil.sh", "C:boot.ini", "..", ".bashrc",
-            ".bashrc", "README", "readme",
+            "a.jpg",
+            "a.jpg",
+            "A.JPG",
+            "a (2).jpg",
+            "dir/b.txt",
+            "..\\..\\evil.sh",
+            "C:boot.ini",
+            "..",
+            ".bashrc",
+            ".bashrc",
+            "README",
+            "readme",
         ]);
         assert_eq!(
             names,
             [
-                "a.jpg", "a (2).jpg", "A (3).JPG", "a (2) (2).jpg", "dir_b.txt", ".._.._evil.sh", "C_boot.ini", "file",
-                ".bashrc", ".bashrc (2)", "README", "readme (2)",
+                "a.jpg",
+                "a (2).jpg",
+                "A (3).JPG",
+                "a (2) (2).jpg",
+                "dir_b.txt",
+                ".._.._evil.sh",
+                "C_boot.ini",
+                "file",
+                ".bashrc",
+                ".bashrc (2)",
+                "README",
+                "readme (2)",
             ]
         );
     }
@@ -445,7 +555,10 @@ mod tests {
     async fn the_stream_carries_each_file_between_its_headers() {
         let tmp = tempfile::tempdir().unwrap();
         let mut entries = Vec::new();
-        for (name, body) in [("one.txt", b"first".as_slice()), ("two.bin", &[7u8; 200_000])] {
+        for (name, body) in [
+            ("one.txt", b"first".as_slice()),
+            ("two.bin", &[7u8; 200_000]),
+        ] {
             let path = tmp.path().join(name);
             std::fs::write(&path, body).unwrap();
             entries.push(Entry {
@@ -459,16 +572,25 @@ mod tests {
         let archive = Archive::new(entries);
         let len = archive.len();
         let chunks: Vec<Bytes> = archive.into_stream().map(Result::unwrap).collect().await;
-        assert!(chunks.iter().all(|chunk| chunk.len() as u64 <= CHUNK), "no more than a chunk at a time");
+        assert!(
+            chunks.iter().all(|chunk| chunk.len() as u64 <= CHUNK),
+            "no more than a chunk at a time"
+        );
         let bytes: Vec<u8> = chunks.concat();
         assert_eq!(bytes.len() as u64, len);
 
         let mut zip = ::zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let mut contents = String::new();
-        zip.by_name("one.txt").unwrap().read_to_string(&mut contents).unwrap();
+        zip.by_name("one.txt")
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
         assert_eq!(contents, "first");
         let mut big = Vec::new();
-        zip.by_name("two.bin").unwrap().read_to_end(&mut big).expect("the CRC checks out");
+        zip.by_name("two.bin")
+            .unwrap()
+            .read_to_end(&mut big)
+            .expect("the CRC checks out");
         assert_eq!(big, [7u8; 200_000]);
     }
 
@@ -477,7 +599,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("short");
         std::fs::write(&path, b"abc").unwrap();
-        let archive = Archive::new(vec![Entry { path, ..entry("short", 10) }]);
+        let archive = Archive::new(vec![Entry {
+            path,
+            ..entry("short", 10)
+        }]);
         let results: Vec<io::Result<Bytes>> = archive.into_stream().collect().await;
         assert!(results.iter().any(|result| result.is_err()));
     }
