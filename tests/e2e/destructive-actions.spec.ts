@@ -3,6 +3,10 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// WebKit's page.route doesn't see requests that pass through the service
+// worker, so the stubbed upload would reach the real server
+test.use({ serviceWorkers: 'block' });
+
 // There was no danger colour in the palette at all, so the irreversible
 // "Delete file" button rendered in exactly the same friendly blue as "Upload",
 // and its Cancel escape hatch was the more visually distinct of the two.
