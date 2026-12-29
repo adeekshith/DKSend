@@ -1,4 +1,6 @@
 import { test, expect, Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 // The token-level contrast spec lives in tests/unit/contrast.test.mjs. This
 // checks the same property one layer out: what the browser actually computes
@@ -138,6 +140,29 @@ for (const colorScheme of ['light', 'dark'] as const) {
       }
       if (colorScheme === 'light') {
         expect(luminance(surface), `a light page should not get a dark block: ${surface}`).toBeGreaterThan(0.8);
+      }
+    });
+
+    test('the kind label, the name warning and Open in browser are readable', async ({ page }) => {
+      const pdf = readFileSync(join(__dirname, 'fixtures', 'media', 'doc.pdf'));
+      const upload = await page.request.put('/?name=contrast.png', { data: pdf });
+      await page.goto((await upload.json()).download_page_url);
+      await expect(page.locator('.file-meta .notice-warn')).toBeVisible();
+      const card = await paintedColor(page, '.download-card', 'background-color');
+      const openButton = '.file-head .actions .btn-secondary';
+      const pairs = [
+        ['kind label', await paintedColor(page, '.file-meta .meta-fact', 'color'), card],
+        ['name warning', await paintedColor(page, '.file-meta .notice-warn', 'color'), card],
+        [
+          'Open in browser',
+          await paintedColor(page, openButton, 'color'),
+          await paintedColor(page, openButton, 'background-color'),
+        ],
+      ];
+      for (const [what, fg, bg] of pairs) {
+        const ratio = contrast(fg, bg);
+        expect(ratio, `${colorScheme}: ${what} ${fg} on ${bg} is ${ratio.toFixed(2)}:1`)
+          .toBeGreaterThanOrEqual(4.5);
       }
     });
 
