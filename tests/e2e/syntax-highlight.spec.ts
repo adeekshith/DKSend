@@ -1,6 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { grantClipboard } from './clipboard';
 
 // Shares through the API and returns the download page URL.
 async function share(page: Page, name: string, body: string | Buffer): Promise<string> {
@@ -97,7 +98,7 @@ test.describe('a coloured preview', () => {
   });
 
   test('leaves the text, its line spans, Copy and selection exactly as they were', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await grantClipboard(context);
     const text = `\n${RUST}\t// after a tab\nfn z() {}\n`;
     await page.goto(await share(page, 'plain.txt', text));
     const plainMarkup = await preview(page).innerHTML();
@@ -118,7 +119,8 @@ test.describe('a coloured preview', () => {
       getSelection()!.addRange(range);
       return getSelection()!.toString();
     });
-    expect(selected, 'no line numbers; Chromium leaves out the last newline').toBe(text.replace(/\n$/, ''));
+    // Chromium leaves out the last newline, and Firefox and WebKit may keep it
+    expect(selected.replace(/\n$/, ''), 'no line numbers').toBe(text.replace(/\n$/, ''));
   });
 
   test('keeps Wrap and Show all working', async ({ page }) => {
