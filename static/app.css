@@ -927,6 +927,12 @@
     font-size: 13px;
   }
 
+  /* After .result's link rule, which it overrides: this one is destructive */
+  .file-results a.file-delete {
+    color: var(--danger-ink);
+    font-size: 13px;
+  }
+
   .qr-block {
     display: flex;
     justify-content: center;

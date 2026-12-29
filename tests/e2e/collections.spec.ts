@@ -135,6 +135,23 @@ test.describe('one link for many files', () => {
     }
   });
 
+  test("a file can be deleted on its own from the card's list", async ({ page }) => {
+    const pageUrl = await uploadAsOne(page, batch(3, { images: 0 }));
+    await result(page).locator('details.file-results summary').click();
+    await expect(result(page).locator('.file-results a.file-delete')).toHaveCount(3);
+
+    const [confirm] = await Promise.all([
+      page.waitForEvent('popup'),
+      result(page).getByRole('link', { name: 'Delete voice.mp3' }).click(),
+    ]);
+    await expect(confirm.locator('.file-meta h2')).toHaveText('voice.mp3');
+    await confirm.getByRole('button', { name: 'Delete file' }).click();
+    await expect(confirm.locator('.card p')).toHaveText('File deleted.');
+
+    const listed = await (await page.request.get(pageUrl, { headers: { Accept: 'application/json' } })).json();
+    expect(listed.files.map((file: { filename: string }) => file.filename)).toEqual(['report.pdf', 'note-1.txt']);
+  });
+
   test('with the box unticked, every file still gets its own card and link', async ({ page }) => {
     const paths = batch(3, { images: 1 });
     await page.goto('/');
