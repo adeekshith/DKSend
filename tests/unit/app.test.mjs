@@ -556,7 +556,7 @@ describe('drag and drop upload', () => {
     assert.ok(!dom2.uploadForm.classList.contains('hidden'), 'form stays visible');
   });
 
-  it('shows a network error message when the request fails', async () => {
+  it('shows a network error message when the request keeps failing', async () => {
     const dom2 = makeDom();
     const ctx2 = loadApp(dom2, { manual: true });
     const file = { name: 'f.txt', size: 10 };
@@ -564,9 +564,13 @@ describe('drag and drop upload', () => {
       makeEvent('drop', { dataTransfer: { files: [file] } }),
     );
     dom2.uploadForm.dispatchEvent(makeEvent('submit'));
+    // The first try and its three retries
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await new Promise((r) => setTimeout(r, 10));
+      ctx2.instances[attempt].fail();
+    }
     await new Promise((r) => setTimeout(r, 10));
-    ctx2.instances[0].fail();
-    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx2.instances.length, 4);
     assert.ok(dom2.resultDiv.innerHTML.includes('Network error'));
   });
 
@@ -972,6 +976,35 @@ describe('one link for many files', () => {
     assert.ok(delays.includes(3000), `waited ${delays}`);
     assert.ok(shown.some((html) => html.includes('Waiting for the server…') && html.includes('in 3 s')), shown.join('\n'));
     ctx.instances[1].respond({ status: 201, json: SUCCESS_JSON });
+    await new Promise((r) => queueMicrotask(r));
+    await new Promise((r) => queueMicrotask(r));
+    assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));
+  });
+
+  it('sends a file again after a dropped connection, waiting 1, 2, then 4 seconds', async () => {
+    const dom = makeDom();
+    const delays = [];
+    const shown = [];
+    const ctx = loadApp(dom, {
+      manual: true,
+      setTimeout: (fn, ms) => {
+        delays.push(ms);
+        shown.push(dom.resultDiv.innerHTML);
+        fn();
+      },
+    });
+    pick(dom, [{ name: 'a.txt', size: 10 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      ctx.instances[attempt].fail();
+      await new Promise((r) => queueMicrotask(r));
+      await new Promise((r) => queueMicrotask(r));
+    }
+    assert.equal(ctx.instances.length, 4, 'the same file goes again each time');
+    assert.ok(ctx.instances.every((xhr) => xhr.url === ctx.instances[0].url));
+    assert.deepEqual(delays, [1000, 2000, 4000]);
+    assert.ok(shown.every((html) => html.includes('The connection dropped. Retrying a.txt in')), shown.join('\n'));
+    ctx.instances[3].respond({ status: 201, json: SUCCESS_JSON });
     await new Promise((r) => queueMicrotask(r));
     await new Promise((r) => queueMicrotask(r));
     assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));
