@@ -2,7 +2,7 @@
 // spend from the lookup bucket, and a refused upload's body is read before
 // the reply so browsers see it.
 
-use super::api_tests::{get, put, request, send, BROWSER, CURL, JSON};
+use super::api_tests::{BROWSER, CURL, JSON, get, put, request, send};
 use super::collection_tests::{collect, join};
 use super::media::tests::PNG_1X1;
 use super::tests::{test_app, test_state, upload_for_delete};
@@ -26,10 +26,23 @@ async fn finding_what_was_asked_for_spends_no_lookups() {
             (format!("/{code}/victim.txt"), BROWSER),
             (format!("/raw/{code}/victim.txt"), CURL),
         ] {
-            assert_eq!(send(&app, get(&uri, accept)).await.status, StatusCode::OK, "round {round}: {uri}");
+            assert_eq!(
+                send(&app, get(&uri, accept)).await.status,
+                StatusCode::OK,
+                "round {round}: {uri}"
+            );
         }
-        let resume = request(Method::GET, &format!("/raw/{code}"), &[("range", "bytes=4-")], "");
-        assert_eq!(send(&app, resume).await.status, StatusCode::PARTIAL_CONTENT, "round {round}");
+        let resume = request(
+            Method::GET,
+            &format!("/raw/{code}"),
+            &[("range", "bytes=4-")],
+            "",
+        );
+        assert_eq!(
+            send(&app, resume).await.status,
+            StatusCode::PARTIAL_CONTENT,
+            "round {round}"
+        );
     }
 }
 
@@ -73,14 +86,26 @@ async fn misses_still_run_out_at_the_limit_and_then_hits_wait_too() {
     let app = test_app(state);
 
     // 404s and 410s spend alike, whichever lookup finds nothing
-    let misses = [("/nope42".to_string(), StatusCode::NOT_FOUND), (format!("/raw/{expired}"), StatusCode::GONE)];
+    let misses = [
+        ("/nope42".to_string(), StatusCode::NOT_FOUND),
+        (format!("/raw/{expired}"), StatusCode::GONE),
+    ];
     for (uri, status) in misses.iter().chain(&misses[..1]) {
         assert_eq!(send(&app, get(uri, CURL)).await.status, *status, "{uri}");
     }
-    for uri in ["/nope43".to_string(), format!("/{code}"), format!("/raw/{code}"), "/zip/nope44".to_string()] {
+    for uri in [
+        "/nope43".to_string(),
+        format!("/{code}"),
+        format!("/raw/{code}"),
+        "/zip/nope44".to_string(),
+    ] {
         let reply = send(&app, get(&uri, CURL)).await;
         assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
-        assert_eq!(reply.header(header::RETRY_AFTER), Some("20"), "3 a minute is one every 20 seconds");
+        assert_eq!(
+            reply.header(header::RETRY_AFTER),
+            Some("20"),
+            "3 a minute is one every 20 seconds"
+        );
     }
 }
 
@@ -100,8 +125,15 @@ fn checking_spends_nothing_and_a_burst_of_misses_runs_into_debt() {
         limiter.charge_at("ip", start);
     }
     let wait = limiter.check_at("ip", start).unwrap_err();
-    assert!((wait.as_secs_f64() - 6.0).abs() < 1e-6, "5 in debt and 1 to spare is 6 seconds: {wait:?}");
-    assert!(limiter.check_at("ip", start + Duration::from_secs(6)).is_ok());
+    assert!(
+        (wait.as_secs_f64() - 6.0).abs() < 1e-6,
+        "5 in debt and 1 to spare is 6 seconds: {wait:?}"
+    );
+    assert!(
+        limiter
+            .check_at("ip", start + Duration::from_secs(6))
+            .is_ok()
+    );
 }
 
 // ── A refused upload's body ─────────────────────────────────────────────────
@@ -127,7 +159,8 @@ fn with_1k_size_limit(state: &AppState) -> AppState {
 }
 
 fn upload_of(uri: &str, body: Body, headers: &[(&str, &str)]) -> Request<Body> {
-    let mut request = Request::put(uri).header("content-length", (BODY_CHUNKS * CHUNK as u64).to_string());
+    let mut request =
+        Request::put(uri).header("content-length", (BODY_CHUNKS * CHUNK as u64).to_string());
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -149,26 +182,80 @@ async fn a_refused_upload_is_read_before_the_reply_so_browsers_see_it() {
 
     let size = BODY_CHUNKS * CHUNK as u64;
     for (app, uri, status, code, read) in [
-        (&test_app(limited.clone()), "/?name=a.txt", StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", size),
-        (&test_app(locked.clone()), "/?name=a.txt", StatusCode::UNAUTHORIZED, "UNAUTHORIZED", size),
+        (
+            &test_app(limited.clone()),
+            "/?name=a.txt",
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            size,
+        ),
+        (
+            &test_app(locked.clone()),
+            "/?name=a.txt",
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            size,
+        ),
         // Read only up to the size limit, so no refused body can hold the
         // connection: here the first chunk already passes it
-        (&test_app(with_1k_size_limit(&state)), "/?name=a.txt", StatusCode::PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", CHUNK as u64),
-        (&test_app(with_1k_size_limit(&limited)), "/?name=a.txt", StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", CHUNK as u64),
-        (&test_app(with_1k_size_limit(&locked)), "/?name=a.txt", StatusCode::UNAUTHORIZED, "UNAUTHORIZED", CHUNK as u64),
-        (&open, joining.as_str(), StatusCode::FORBIDDEN, "FORBIDDEN", size),
-        (&open, "/?name=a.txt&collection=nope42", StatusCode::NOT_FOUND, "NOT_FOUND", size),
-        (&open, "/?name=a.txt&expires=soon", StatusCode::BAD_REQUEST, "EXPIRY_INVALID", size),
+        (
+            &test_app(with_1k_size_limit(&state)),
+            "/?name=a.txt",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "FILE_TOO_LARGE",
+            CHUNK as u64,
+        ),
+        (
+            &test_app(with_1k_size_limit(&limited)),
+            "/?name=a.txt",
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            CHUNK as u64,
+        ),
+        (
+            &test_app(with_1k_size_limit(&locked)),
+            "/?name=a.txt",
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            CHUNK as u64,
+        ),
+        (
+            &open,
+            joining.as_str(),
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            size,
+        ),
+        (
+            &open,
+            "/?name=a.txt&collection=nope42",
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            size,
+        ),
+        (
+            &open,
+            "/?name=a.txt&expires=soon",
+            StatusCode::BAD_REQUEST,
+            "EXPIRY_INVALID",
+            size,
+        ),
     ] {
         let (body, pulled) = counted_body();
-        send(app, upload_of(uri, body, &[])).await.assert_json_error(status, code);
+        send(app, upload_of(uri, body, &[]))
+            .await
+            .assert_json_error(status, code);
         assert_eq!(pulled.load(Ordering::SeqCst), read, "{status} {uri}");
 
         // curl's Expect: 100-continue waits for this reply before sending
         let (body, pulled) = counted_body();
         let waiting = upload_of(uri, body, &[("expect", "100-continue")]);
         send(app, waiting).await.assert_json_error(status, code);
-        assert_eq!(pulled.load(Ordering::SeqCst), 0, "{status} {uri}, Expect: 100-continue");
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            0,
+            "{status} {uri}, Expect: 100-continue"
+        );
     }
 }
 
@@ -178,13 +265,21 @@ async fn a_refused_upload_that_stops_arriving_is_answered_once_it_goes_quiet() {
     let mut locked = test_state(tmp.path()).await;
     locked.config.upload_token = Some("secret".to_string());
     let app = test_app(locked);
-    let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(&[0; CHUNK])) })
-        .chain(futures_util::stream::pending());
+    let stalled = futures_util::stream::once(async {
+        Ok::<_, std::io::Error>(Bytes::from_static(&[0; CHUNK]))
+    })
+    .chain(futures_util::stream::pending());
     tokio::time::pause(); // the idle wait then passes as soon as nothing else can run
     let started = tokio::time::Instant::now();
-    let reply = tokio::time::timeout(DRAIN_IDLE * 2, send(&app, upload_of("/?name=a.txt", Body::from_stream(stalled), &[])))
-        .await
-        .expect("lets a sender that went quiet go");
+    let reply = tokio::time::timeout(
+        DRAIN_IDLE * 2,
+        send(
+            &app,
+            upload_of("/?name=a.txt", Body::from_stream(stalled), &[]),
+        ),
+    )
+    .await
+    .expect("lets a sender that went quiet go");
     reply.assert_json_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
     assert!(started.elapsed() >= DRAIN_IDLE);
 }
