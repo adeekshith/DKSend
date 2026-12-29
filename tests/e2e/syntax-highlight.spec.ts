@@ -119,7 +119,7 @@ test.describe('a coloured preview', () => {
     expect(tokens['tok-number']).toEqual(expect.arrayContaining(['3000', 'false', 'null']));
   });
 
-  test('leaves the text, its line spans, Copy and selection exactly as they were', async ({ page, context }) => {
+  test('leaves the text, its line spans, Copy and selection exactly as they were', async ({ page, context, browserName }) => {
     await grantClipboard(context);
     const text = `\n${RUST}\t// after a tab, then CRLF\r\nfn z() {}\r\n`;
     await page.goto(await share(page, 'plain.txt', text));
@@ -141,8 +141,10 @@ test.describe('a coloured preview', () => {
       getSelection()!.addRange(range);
       return getSelection()!.toString();
     });
-    // Chromium leaves out the last line ending, and Firefox and WebKit may keep it
-    expect(selected.replace(/\r?\n$/, ''), 'no line numbers').toBe(text.replace(/\r?\n$/, ''));
+    // Chromium leaves out the last line ending, and Firefox and WebKit may keep it.
+    // Firefox's selection also writes each CR as a line break of its own.
+    const shown = browserName === 'firefox' ? text.replace(/\r/g, '\n') : text;
+    expect(selected.replace(/\r?\n$/, ''), 'no line numbers').toBe(shown.replace(/\r?\n$/, ''));
   });
 
   test('keeps Wrap and Show all working', async ({ page }) => {
