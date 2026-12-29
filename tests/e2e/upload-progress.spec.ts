@@ -3,10 +3,11 @@ import { writeFileSync, mkdtempSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
-test.describe('upload progress', () => {
-  // page.route cannot see requests that pass through the service worker
-  test.use({ serviceWorkers: 'block' });
+// WebKit's page.route doesn't see requests that pass through the service
+// worker, so the stubbed upload would reach the real server
+test.use({ serviceWorkers: 'block' });
 
+test.describe('upload progress', () => {
   test('shows a progress bar while uploading', async ({ page }) => {
     // Hold the PUT before letting it through so the progress UI stays on
     // screen long enough to assert on (localhost uploads complete

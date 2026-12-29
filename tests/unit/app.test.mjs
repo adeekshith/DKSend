@@ -380,6 +380,18 @@ describe('drag and drop upload', () => {
     assert.equal(labelMatches.length, 4, 'expected four row-label spans');
   });
 
+  it('names every link field in the result block', async () => {
+    const file = { name: 'doc.pdf', size: 2048 };
+    dom.dropZone.dispatchEvent(
+      makeEvent('drop', { dataTransfer: { files: [file] } }),
+    );
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await new Promise((r) => setTimeout(r, 10));
+    const fields = dom.resultDiv.innerHTML.match(/<input[^>]*>/g) || [];
+    const names = fields.map((field) => field.match(/aria-label="([^"]*)"/)?.[1]);
+    assert.deepEqual(names, ['Page link', 'Raw link', 'SHA-256', 'Delete link']);
+  });
+
   it('renders the delete link with a copy button', async () => {
     const file = { name: 'doc.pdf', size: 2048 };
     dom.dropZone.dispatchEvent(
@@ -556,7 +568,7 @@ describe('drag and drop upload', () => {
     assert.ok(!dom2.uploadForm.classList.contains('hidden'), 'form stays visible');
   });
 
-  it('shows a network error message when the request fails', async () => {
+  it('shows a network error message when the request keeps failing', async () => {
     const dom2 = makeDom();
     const ctx2 = loadApp(dom2, { manual: true });
     const file = { name: 'f.txt', size: 10 };
@@ -564,9 +576,13 @@ describe('drag and drop upload', () => {
       makeEvent('drop', { dataTransfer: { files: [file] } }),
     );
     dom2.uploadForm.dispatchEvent(makeEvent('submit'));
+    // The first try and its three retries
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await new Promise((r) => setTimeout(r, 10));
+      ctx2.instances[attempt].fail();
+    }
     await new Promise((r) => setTimeout(r, 10));
-    ctx2.instances[0].fail();
-    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx2.instances.length, 4);
     assert.ok(dom2.resultDiv.innerHTML.includes('Network error'));
   });
 
@@ -907,6 +923,30 @@ describe('one link for many files', () => {
     assert.ok(dom.uploadForm.classList.contains('hidden'));
   });
 
+  it("names the card's link fields and lists a Delete link for each file that landed", async () => {
+    const dom = makeDom();
+    loadApp(dom, {
+      responses: [
+        { status: 201, json: COLLECTION_JSON },
+        { status: 201, json: { ...fileJson('a.txt', 10), delete_url: 'http://localhost/delete/aaa?token=t1' } },
+        { status: 413, json: { success: false, error: { message: 'too big' } } },
+      ],
+    });
+    dom.oneLink.checked = true;
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.bin', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+
+    const html = dom.resultDiv.innerHTML;
+    assert.ok(html.includes(`readonly aria-label="Page link" value="${COLLECTION_JSON.page_url}"`), html);
+    assert.ok(html.includes(`readonly aria-label="Delete all link" value="${COLLECTION_JSON.delete_url}"`), html);
+    assert.ok(
+      html.includes('<a class="file-delete" href="http://localhost/delete/aaa?token=t1" target="_blank" rel="noopener" aria-label="Delete a.txt">Delete</a>'),
+      html,
+    );
+    assert.ok(!html.includes('aria-label="Delete b.bin"'), 'a failed file has nothing to delete');
+  });
+
   it('keeps separate links when the option is off', async () => {
     const dom = makeDom();
     const ctx = loadApp(dom);
@@ -972,6 +1012,35 @@ describe('one link for many files', () => {
     assert.ok(delays.includes(3000), `waited ${delays}`);
     assert.ok(shown.some((html) => html.includes('Waiting for the server…') && html.includes('in 3 s')), shown.join('\n'));
     ctx.instances[1].respond({ status: 201, json: SUCCESS_JSON });
+    await new Promise((r) => queueMicrotask(r));
+    await new Promise((r) => queueMicrotask(r));
+    assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));
+  });
+
+  it('sends a file again after a dropped connection, waiting 1, 2, then 4 seconds', async () => {
+    const dom = makeDom();
+    const delays = [];
+    const shown = [];
+    const ctx = loadApp(dom, {
+      manual: true,
+      setTimeout: (fn, ms) => {
+        delays.push(ms);
+        shown.push(dom.resultDiv.innerHTML);
+        fn();
+      },
+    });
+    pick(dom, [{ name: 'a.txt', size: 10 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      ctx.instances[attempt].fail();
+      await new Promise((r) => queueMicrotask(r));
+      await new Promise((r) => queueMicrotask(r));
+    }
+    assert.equal(ctx.instances.length, 4, 'the same file goes again each time');
+    assert.ok(ctx.instances.every((xhr) => xhr.url === ctx.instances[0].url));
+    assert.deepEqual(delays, [1000, 2000, 4000]);
+    assert.ok(shown.every((html) => html.includes('The connection dropped. Retrying a.txt in')), shown.join('\n'));
+    ctx.instances[3].respond({ status: 201, json: SUCCESS_JSON });
     await new Promise((r) => queueMicrotask(r));
     await new Promise((r) => queueMicrotask(r));
     assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));
@@ -1224,7 +1293,8 @@ describe('download page upload time', () => {
 });
 
 describe('a share arriving from the system Share menu', () => {
-  const { SHARE_CACHE, SHARE_INDEX } = loadApp(makeDom(), { expose: ['SHARE_CACHE', 'SHARE_INDEX'] }).exposed;
+  const { SHARE_CACHE_PREFIX, SHARE_INDEX } = loadApp(makeDom(), { expose: ['SHARE_CACHE_PREFIX', 'SHARE_INDEX'] }).exposed;
+  const ID = '1767000000000-0a1b2c3d';
   const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
   // The share loads asynchronously, and the first Blob round trip can be slow
   const until = async (condition) => {
@@ -1233,7 +1303,7 @@ describe('a share arriving from the system Share menu', () => {
     }
   };
 
-  // Cache Storage holding a share the way sw.js leaves it
+  // Cache Storage holding a share under ID, the way sw.js leaves it
   const storedShare = ({ files = [], title = '', text = '', url = '' }) => {
     const entries = new Map();
     const index = { title, text, url, files: [] };
@@ -1244,9 +1314,13 @@ describe('a share arriving from the system Share menu', () => {
     });
     entries.set(SHARE_INDEX, new Blob([JSON.stringify(index)]));
     const storage = {
-      names: new Set([SHARE_CACHE]),
+      names: new Set([SHARE_CACHE_PREFIX + ID]),
+      async has(name) {
+        return storage.names.has(name);
+      },
       async open(name) {
-        return { match: async (key) => (storage.names.has(name) && entries.has(key) ? new Response(entries.get(key)) : undefined) };
+        storage.names.add(name);
+        return { match: async (key) => (name === SHARE_CACHE_PREFIX + ID && entries.has(key) ? new Response(entries.get(key)) : undefined) };
       },
       async delete(name) {
         return storage.names.delete(name);
@@ -1268,7 +1342,7 @@ describe('a share arriving from the system Share menu', () => {
 
   it('preselects shared files for upload, names kept, and cleans the URL', async () => {
     const caches = storedShare({ files: [new File(['one'], 'IMG_0001.jpg', { type: 'image/jpeg' }), new File(['two'], 'IMG_0002.jpg', { type: 'image/jpeg' })] });
-    const { dom, replaced } = await arrive('?shared=1', caches, labelChanged);
+    const { dom, replaced } = await arrive(`?shared=${ID}`, caches, labelChanged);
     assert.equal(dom.uploadForm.dataset.mode, 'file');
     assert.equal(dom.spanEl.textContent, '2 files selected');
     assert.ok(dom.filenameInput.disabled, 'two files keep their own names');
@@ -1278,7 +1352,7 @@ describe('a share arriving from the system Share menu', () => {
 
   it('uploads nothing until the sender presses Upload, then sends the shared bytes', async () => {
     const dom = makeDom();
-    const window = { location: { search: '?shared=1' }, history: { replaceState() {} }, caches: storedShare({ files: [new File(['photo bytes'], 'IMG_0001.jpg', { type: 'image/jpeg' })] }) };
+    const window = { location: { search: `?shared=${ID}` }, history: { replaceState() {} }, caches: storedShare({ files: [new File(['photo bytes'], 'IMG_0001.jpg', { type: 'image/jpeg' })] }) };
     const ctx = loadApp(dom, { window });
     await until(() => labelChanged(dom));
     assert.equal(ctx.instances.length, 0);
@@ -1294,11 +1368,28 @@ describe('a share arriving from the system Share menu', () => {
 
   it('puts shared text, title and link into Text mode', async () => {
     const caches = storedShare({ title: 'Example', text: 'Have a look', url: 'https://example.com/a' });
-    const { dom, replaced } = await arrive('?shared=1', caches, (page) => page.uploadForm.dataset.mode === 'text');
+    const { dom, replaced } = await arrive(`?shared=${ID}`, caches, (page) => page.uploadForm.dataset.mode === 'text');
     assert.equal(dom.uploadForm.dataset.mode, 'text');
     assert.equal(dom.textInput.value, 'Example\nHave a look\nhttps://example.com/a');
     assert.equal(dom.spanEl.textContent, 'Drag & drop or click to choose a file');
     assert.deepEqual(replaced, [[null, '', '/']]);
+  });
+
+  it('takes only the share its own id names', async () => {
+    const caches = storedShare({ files: [new File(['x'], 'mine.txt')] });
+    const { dom } = await arrive('?shared=1767000000001-ffffffff', caches, noticeShown);
+    assert.equal(dom.spanEl.textContent, 'Drag & drop or click to choose a file');
+    assert.ok(caches.names.has(SHARE_CACHE_PREFIX + ID), "another page's share is left for it");
+    assert.equal(caches.names.size, 1, 'no cache is made for an id with nothing stored');
+  });
+
+  it('selects files shared with text and says the text is left out', async () => {
+    const caches = storedShare({ files: [new File(['png'], 'shot.png', { type: 'image/png' })], text: 'https://example.com/a' });
+    const { dom } = await arrive(`?shared=${ID}`, caches, noticeShown);
+    assert.equal(dom.uploadForm.dataset.mode, 'file');
+    assert.equal(dom.spanEl.textContent, 'shot.png');
+    assert.match(dom.resultDiv.innerHTML, /class="notice-warn" role="alert"/);
+    assert.match(dom.resultDiv.innerHTML, /text shared with them is left out/);
   });
 
   it('says why when the worker could not store the share', async () => {
@@ -1315,8 +1406,8 @@ describe('a share arriving from the system Share menu', () => {
   });
 
   it('reads a failure into an unreadable store', async () => {
-    const broken = { open: async () => { throw new Error('SecurityError'); } };
-    const { dom } = await arrive('?shared=1', broken, noticeShown);
+    const broken = { has: async () => { throw new Error('SecurityError'); } };
+    const { dom } = await arrive(`?shared=${ID}`, broken, noticeShown);
     assert.match(dom.resultDiv.innerHTML, /couldn&#39;t keep what you shared/);
   });
 

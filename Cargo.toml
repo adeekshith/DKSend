@@ -21,11 +21,14 @@ serde_json = "1"
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "signal", "sync", "time"] }
 tower-http = { version = "0.7", features = ["trace", "fs", "set-header"] }
+unicode-normalization = "0.1"
 urlencoding = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+# Paused time, so the 30-second drain wait runs instantly
+tokio = { version = "1", features = ["test-util"] }
 # Validates real responses against openapi.json; no remote $refs to fetch
 jsonschema = { version = "0.67", default-features = false }
 # An independent reader for the collection zips; stored entries need no codecs

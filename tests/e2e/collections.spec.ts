@@ -2,7 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { batch, dropFiles, shareBatch, unzip } from './collection-helpers';
-import { ExtraServer, startRateLimitedServer } from './servers';
+import { emptyUploadBucket, ownServer } from './own-server';
 
 const result = (page: Page) => page.locator('[data-result]');
 const linkValue = (page: Page, label: string) =>
@@ -137,6 +137,23 @@ test.describe('one link for many files', () => {
     }
   });
 
+  test("a file can be deleted on its own from the card's list", async ({ page }) => {
+    const pageUrl = await uploadAsOne(page, batch(3, { images: 0 }));
+    await result(page).locator('details.file-results summary').click();
+    await expect(result(page).locator('.file-results a.file-delete')).toHaveCount(3);
+
+    const [confirm] = await Promise.all([
+      page.waitForEvent('popup'),
+      result(page).getByRole('link', { name: 'Delete voice.mp3' }).click(),
+    ]);
+    await expect(confirm.locator('.file-meta h2')).toHaveText('voice.mp3');
+    await confirm.getByRole('button', { name: 'Delete file' }).click();
+    await expect(confirm.locator('.card p')).toHaveText('File deleted.');
+
+    const listed = await (await page.request.get(pageUrl, { headers: { Accept: 'application/json' } })).json();
+    expect(listed.files.map((file: { filename: string }) => file.filename)).toEqual(['report.pdf', 'note-1.txt']);
+  });
+
   test('with the box unticked, every file still gets its own card and link', async ({ page }) => {
     const paths = batch(3, { images: 1 });
     await page.goto('/');
@@ -186,26 +203,21 @@ test.describe('without JavaScript', () => {
 });
 
 // Every other spec shares one server with the limiter off; this one starts
-// its own
+// its own at 60 uploads a minute, so each wait is a second
 test.describe('a rate-limited server', () => {
-  let server: ExtraServer;
+  let server: Awaited<ReturnType<typeof ownServer>>;
 
-  test.beforeAll(async ({}, workerInfo) => {
-    server = await startRateLimitedServer(workerInfo.parallelIndex);
+  test.beforeAll(async () => {
+    server = await ownServer({ RATE_LIMIT_UPLOADS_PER_MIN: '60', RATE_LIMIT_LOOKUPS_PER_MIN: '0' });
   });
 
-  test.afterAll(() => server?.stop());
+  test.afterAll(() => {
+    server?.stop();
+  });
 
   test('a batch that meets the limit waits out Retry-After and every file still lands', async ({ page }) => {
-    // Empty this address's bucket, so the page's own requests meet the limit
-    let refused;
-    for (let i = 0; i < 200 && !refused; i++) {
-      const response = await page.request.put(`${server.base}/?name=filler.txt`, { data: 'x' });
-      if (response.status() === 429) {
-        refused = response;
-      }
-    }
-    expect(refused?.headers()['retry-after'], 'a minute shared by 60 uploads').toBe('1');
+    const refused = await emptyUploadBucket(page.request, server.base);
+    expect(refused.headers()['retry-after'], 'a minute shared by 60 uploads').toBe('1');
 
     await page.goto(`${server.base}/`);
     const paths = batch(3, { images: 1 });

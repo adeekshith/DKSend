@@ -1,9 +1,10 @@
 import { Page } from '@playwright/test';
-import { writeFileSync, mkdtempSync } from 'fs';
+import { closeSync, ftruncateSync, mkdtempSync, openSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
-type Share = { files?: string[]; title?: string; text?: string; url?: string };
+type FilePayload = { name: string; mimeType: string; buffer: Buffer };
+type Share = { files?: string[] | FilePayload[]; title?: string; text?: string; url?: string };
 
 // What Chrome does with the manifest's share_target: a multipart form POST
 // to /share, files under "files" and the text parts under their own names
@@ -42,5 +43,14 @@ export async function openWithWorker(page: Page) {
 export function tempFile(name: string, contents: string | Buffer) {
   const path = join(mkdtempSync(join(tmpdir(), 'share-')), name);
   writeFileSync(path, contents);
+  return path;
+}
+
+// All zeros and sparse, so no memory or disk goes on its size
+export function sparseFile(name: string, size: number) {
+  const path = join(mkdtempSync(join(tmpdir(), 'share-')), name);
+  const fd = openSync(path, 'w');
+  ftruncateSync(fd, size);
+  closeSync(fd);
   return path;
 }

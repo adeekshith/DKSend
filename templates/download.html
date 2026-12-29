@@ -61,12 +61,12 @@
           {#- No whitespace between the spans: inside a <pre> it would become part
               of the text that Copy text reads. -#}
           {%- if let Some(lines) = preview.lines %}
-          <pre id="file-contents" class="text-body" data-digits="{{ preview.gutter_digits }}"{% if let Some(language) = preview.language %} data-lang="{{ language }}"{% endif %} tabindex="0">{% for line in lines %}<span class="ln">{{ line }}</span>{% endfor %}</pre>
+          <pre id="file-contents" class="text-body" data-digits="{{ preview.gutter_digits }}"{% if let Some(language) = preview.language %} data-lang="{{ language }}"{% endif %} tabindex="0">{% for line in lines %}<span class="ln">{{ line|keep_cr }}</span>{% endfor %}</pre>
           {%- else %}
           {#- The parser drops a newline straight after <pre>, so this one goes
               in place of a blank first line in the text. -#}
           <pre id="file-contents" class="text-body" tabindex="0">
-{{ preview.text }}</pre>
+{{ preview.text|keep_cr }}</pre>
           {%- endif %}
           <button type="button" class="text-expand" data-expand aria-controls="file-contents" aria-expanded="false" hidden>Show all {{ preview.line_label() }}</button>
         </div>
@@ -79,18 +79,18 @@
           <div class="link-list">
             <div class="link-row">
               <span class="row-label">Page</span>
-              <input type="text" readonly value="{{ download_page_url }}" aria-label="Page link">
+              <input type="text" readonly aria-label="Page link" value="{{ download_page_url }}">
               <button type="button" class="btn btn-secondary" data-copy="{{ download_page_url }}">Copy</button>
             </div>
             <div class="link-row">
               <span class="row-label">Raw</span>
-              <input type="text" readonly value="{{ download_url }}" aria-label="Raw link">
+              <input type="text" readonly aria-label="Raw link" value="{{ download_url }}">
               <button type="button" class="btn btn-secondary" data-copy="{{ download_url }}">Copy</button>
             </div>
             {%- if !sha256_hex.is_empty() %}
             <div class="link-row hash-row">
               <span class="row-label">SHA-256</span>
-              <input type="text" readonly value="{{ sha256_hex }}" aria-label="SHA-256">
+              <input type="text" readonly aria-label="SHA-256" value="{{ sha256_hex }}">
               <button type="button" class="btn btn-secondary" data-copy="{{ sha256_hex }}">Copy</button>
             </div>
             {%- endif %}
@@ -112,10 +112,10 @@
 {% block scripts %}
     <script src="/static/qr.js?v={{ chrome.asset_v }}" defer></script>
     <script src="/static/app.js?v={{ chrome.asset_v }}" defer></script>
-    {#- Only for a preview with a grammar, so other pages never fetch them.
-        highlight.js is a module to keep its names out of app.js's scope. -#}
+    {#- Only for a preview with a grammar, so other pages never fetch it; it
+        loads Prism in a worker. A module, to keep its names out of app.js's
+        scope. -#}
     {%- if let Some(preview) = preview %}{% if preview.language.is_some() %}
-    <script src="/static/prism.js?v={{ chrome.asset_v }}" data-manual defer></script>
     <script type="module" src="/static/highlight.js?v={{ chrome.asset_v }}"></script>
     {%- endif %}{% endif %}
 {% endblock %}

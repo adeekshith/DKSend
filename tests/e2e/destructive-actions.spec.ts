@@ -3,6 +3,10 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// WebKit's page.route doesn't see requests that pass through the service
+// worker, so the stubbed upload would reach the real server
+test.use({ serviceWorkers: 'block' });
+
 // There was no danger colour in the palette at all, so the irreversible
 // "Delete file" button rendered in exactly the same friendly blue as "Upload",
 // and its Cancel escape hatch was the more visually distinct of the two.
@@ -29,8 +33,7 @@ async function deleteUrlFor(page: Page, name: string): Promise<string> {
 
 for (const colorScheme of ['light', 'dark'] as const) {
   test.describe(`${colorScheme} mode`, () => {
-    // page.route cannot see requests that pass through the service worker
-    test.use({ colorScheme, serviceWorkers: 'block' });
+    test.use({ colorScheme });
 
     test('the delete button is visually distinct from cancel and from upload', async ({ page }) => {
       const uploadBg = await (async () => {

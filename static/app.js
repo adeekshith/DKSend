@@ -182,31 +182,42 @@ document.addEventListener('click', async (event) => {
   setButtonState(button, ok);
 });
 
-// Shares from the system Share menu, as sw.js stores them under these names
-const SHARE_CACHE = 'dksend-share';
+// Shares from the system Share menu, as sw.js stores them: one cache per
+// share, named by the id the page gets as ?shared=<id>
+const SHARE_CACHE_PREFIX = 'dksend-share-';
 const SHARE_INDEX = '/share-target/index';
 const SHARE_NOTICES = {
   failed: "Your browser couldn't keep what you shared, most likely because it is bigger than the storage the browser has free. Choose the file here instead.",
   unavailable: "The share didn't come through because sharing wasn't set up in this browser yet. Share again, or choose the file here.",
+  textLeftOut: 'Only the files are uploaded: the text shared with them is left out.',
 };
 
-// Apps split a share across title, text and url differently (Android puts a
-// page's link in text), so keep each part once, in that order.
+// Apps split a share across title, text and url differently, and Android
+// repeats a page's link in text, so drop exact repeats and a link the text
+// already holds.
 const sharedText = ({ title, text, url }) => {
-  const kept = [];
-  for (const part of [title, text, url]) {
+  const parts = [];
+  for (const part of [title, text]) {
     const trimmed = (part || '').trim();
-    if (trimmed && !kept.some((earlier) => earlier.includes(trimmed))) {
-      kept.push(trimmed);
+    if (trimmed && !parts.includes(trimmed)) {
+      parts.push(trimmed);
     }
   }
-  return kept.join('\n');
+  const link = (url || '').trim();
+  if (link && !parts.some((part) => part.includes(link))) {
+    parts.push(link);
+  }
+  return parts.join('\n');
 };
 
-// Reads the stored share and deletes it, so it fills the form only once.
-// null when nothing is stored.
-const takeShare = async (cacheStorage) => {
-  const cache = await cacheStorage.open(SHARE_CACHE);
+// Reads the share stored under `id` and deletes it, so it fills the form
+// only once. null when there is none.
+const takeShare = async (cacheStorage, id) => {
+  const cacheName = SHARE_CACHE_PREFIX + id;
+  if (!(await cacheStorage.has(cacheName))) {
+    return null;
+  }
+  const cache = await cacheStorage.open(cacheName);
   const indexResponse = await cache.match(SHARE_INDEX);
   if (!indexResponse) {
     return null;
@@ -217,7 +228,7 @@ const takeShare = async (cacheStorage) => {
     const blob = await (await cache.match(key)).blob();
     files.push(new File([blob], name, { type }));
   }
-  await cacheStorage.delete(SHARE_CACHE);
+  await cacheStorage.delete(cacheName);
   return { files, text: sharedText(index) };
 };
 
@@ -368,28 +379,33 @@ if (uploadForm) {
   // Install and Share-to: the worker (sw.js) makes the page installable and
   // catches shares from the system Share menu, which land here as ?shared=.
   // The sender still picks expiry and token and presses Upload.
-  const showShareNotice = (message) => {
+  const showShareNotice = (message, tone = 'notice-danger') => {
     if (result) {
-      result.innerHTML = `<p class="notice-danger" role="alert">${escapeHtml(message)}</p>`;
+      result.innerHTML = `<p class="${tone}" role="alert">${escapeHtml(message)}</p>`;
       result.classList.remove('hidden');
     }
   };
 
+  // status is a share's id, or why there is none: sw.js sends "failed", the
+  // server "unavailable"
   const loadShare = async (status) => {
-    if (status !== '1') {
-      showShareNotice(SHARE_NOTICES[status] || SHARE_NOTICES.failed);
+    if (status === 'unavailable') {
+      showShareNotice(SHARE_NOTICES.unavailable);
       return;
     }
-    try {
-      const share = await takeShare(window.caches);
-      if (share?.files.length) {
-        setMode('file');
-        setSelectedFiles(wrapFiles(share.files));
-      } else if (share?.text && textInput) {
-        setMode('text');
-        textInput.value = share.text;
+    const share = await takeShare(window.caches, status).catch(() => null);
+    if (share?.files.length) {
+      setMode('file');
+      setSelectedFiles(wrapFiles(share.files));
+      // A notice rather than an extra .txt: the sender picked files, and the
+      // text is often a page title or link they never meant to send
+      if (share.text) {
+        showShareNotice(SHARE_NOTICES.textLeftOut, 'notice-warn');
       }
-    } catch (_) {
+    } else if (share?.text && textInput) {
+      setMode('text');
+      textInput.value = share.text;
+    } else {
       showShareNotice(SHARE_NOTICES.failed);
     }
   };
@@ -422,7 +438,8 @@ if (uploadForm) {
   // XHR instead of fetch: only XMLHttpRequest exposes upload progress events.
   // fetch() upload progress (duplex streaming request bodies) is still
   // Chromium-only and HTTPS-only as of 2026, so XHR stays. Resolves with the
-  // reply's JSON as { data }, or on a 429 with { retryAfter } in milliseconds.
+  // reply's JSON as { data }, on a 429 with { retryAfter } in milliseconds,
+  // and with { dropped } when the connection fails.
   const sendOnce = (method, url, { body = null, headers = {}, onProgress } = {}) =>
     new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -457,24 +474,33 @@ if (uploadForm) {
           reject(new Error(data.error?.message || 'Upload failed'));
         }
       };
-      xhr.onerror = () => reject(new Error('Network error during upload'));
+      xhr.onerror = () => resolve({ dropped: true });
       xhr.send(body);
     });
 
   // A rate-limited request waits out the server's Retry-After and goes again,
-  // so a big batch slows to the server's pace instead of losing its last files
-  const MAX_ATTEMPTS = 10;
+  // so a big batch slows to the server's pace instead of losing its last
+  // files. A dropped connection goes again after 1, 2, then 4 seconds.
+  const RETRIES = { refused: 9, dropped: 3 };
+  const GIVE_UP = {
+    refused: 'Too many requests. Try again shortly.',
+    dropped: 'Network error during upload',
+  };
   const request = async (method, url, options) => {
-    for (let attempt = 1; ; attempt += 1) {
-      const { data, retryAfter } = await sendOnce(method, url, options);
+    const failures = { refused: 0, dropped: 0 };
+    for (;;) {
+      const { data, retryAfter, dropped } = await sendOnce(method, url, options);
       if (data) {
         return data;
       }
-      if (attempt === MAX_ATTEMPTS) {
-        throw new Error('Too many requests. Try again shortly.');
+      const reason = dropped ? 'dropped' : 'refused';
+      failures[reason] += 1;
+      if (failures[reason] > RETRIES[reason]) {
+        throw new Error(GIVE_UP[reason]);
       }
-      options.onWait?.(retryAfter);
-      await sleep(retryAfter);
+      const wait = dropped ? 1000 * 2 ** (failures.dropped - 1) : retryAfter;
+      options.onWait?.(wait, reason);
+      await sleep(wait);
     }
   };
 
@@ -515,10 +541,11 @@ if (uploadForm) {
     `;
   };
 
-  const renderWaitingHtml = (label, ms) => `
+  const WAIT_REASONS = { refused: 'It asked for a pause.', dropped: 'The connection dropped.' };
+  const renderWaitingHtml = (label, ms, reason) => `
       <div class="upload-progress" role="status" aria-live="polite">
         <p>Waiting for the server…</p>
-        <span class="progress-text">It asked for a pause. Retrying ${escapeHtml(label)} in ${Math.round(ms / 1000)} s.</span>
+        <span class="progress-text">${WAIT_REASONS[reason]} Retrying ${escapeHtml(label)} in ${Math.round(ms / 1000)} s.</span>
       </div>
     `;
 
@@ -526,10 +553,10 @@ if (uploadForm) {
     // The server-side expiry clamp is an adjustment, not a failure.
     const warning = data.warning ? `<p class="notice-warn">${escapeHtml(data.warning)}</p>` : '';
     const hashRow = data.sha256
-      ? `<div class="link-row hash-row"><span class="row-label">SHA-256</span><input type="text" readonly value="${escapeHtml(data.sha256)}" aria-label="SHA-256"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.sha256)}">Copy</button></div>`
+      ? `<div class="link-row hash-row"><span class="row-label">SHA-256</span><input type="text" readonly aria-label="SHA-256" value="${escapeHtml(data.sha256)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.sha256)}">Copy</button></div>`
       : '';
     const deleteRow = data.delete_url
-      ? `<div class="link-row"><span class="row-label">Delete</span><input type="text" readonly value="${escapeHtml(data.delete_url)}" aria-label="Delete link"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.delete_url)}">Copy</button></div>`
+      ? `<div class="link-row"><span class="row-label">Delete</span><input type="text" readonly aria-label="Delete link" value="${escapeHtml(data.delete_url)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.delete_url)}">Copy</button></div>`
       : '';
     return `
       <div class="file-card">
@@ -542,12 +569,12 @@ if (uploadForm) {
         <div class="link-list">
           <div class="link-row">
             <span class="row-label">Page</span>
-            <input type="text" readonly value="${escapeHtml(data.download_page_url)}" aria-label="Page link">
+            <input type="text" readonly aria-label="Page link" value="${escapeHtml(data.download_page_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.download_page_url)}">Copy</button>
           </div>
           <div class="link-row">
             <span class="row-label">Raw</span>
-            <input type="text" readonly value="${escapeHtml(data.raw_download_url)}" aria-label="Raw link">
+            <input type="text" readonly aria-label="Raw link" value="${escapeHtml(data.raw_download_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.raw_download_url)}">Copy</button>
           </div>
           ${hashRow}
@@ -569,7 +596,7 @@ if (uploadForm) {
   const renderFileResult = ({ name, data, error }) =>
     error
       ? `<li><strong>${escapeHtml(name)}</strong> <span class="notice-danger">${escapeHtml(error)}</span></li>`
-      : `<li><a href="${escapeHtml(data.download_page_url)}" target="_blank" rel="noopener">${escapeHtml(data.filename)}</a> <span class="file-size">${humanSize(data.size_bytes)}</span></li>`;
+      : `<li><a href="${escapeHtml(data.download_page_url)}" target="_blank" rel="noopener">${escapeHtml(data.filename)}</a> <span class="file-size">${humanSize(data.size_bytes)}</span> <a class="file-delete" href="${escapeHtml(data.delete_url)}" target="_blank" rel="noopener" aria-label="Delete ${escapeHtml(data.filename)}">Delete</a></li>`;
 
   // One card for the batch: the collection's link, its QR and Delete all, and
   // folded under them each file's result, failures first
@@ -590,12 +617,12 @@ if (uploadForm) {
         <div class="link-list">
           <div class="link-row">
             <span class="row-label">Page</span>
-            <input type="text" readonly value="${escapeHtml(collection.page_url)}" aria-label="Page link">
+            <input type="text" readonly aria-label="Page link" value="${escapeHtml(collection.page_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.page_url)}">Copy</button>
           </div>
           <div class="link-row">
             <span class="row-label">Delete all</span>
-            <input type="text" readonly value="${escapeHtml(collection.delete_url)}" aria-label="Delete all link">
+            <input type="text" readonly aria-label="Delete all link" value="${escapeHtml(collection.delete_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.delete_url)}">Copy</button>
           </div>
         </div>
@@ -648,9 +675,9 @@ if (uploadForm) {
           lastPct = pct;
           show(renderProgressHtml(label, loaded, total));
         },
-        onWait: (ms) => {
+        onWait: (ms, reason) => {
           lastPct = -1;
-          show(renderWaitingHtml(label, ms));
+          show(renderWaitingHtml(label, ms, reason));
         },
       });
       return { name, data };
@@ -680,7 +707,7 @@ if (uploadForm) {
     try {
       collection = await createCollection({
         ...options,
-        onWait: (ms) => showResult(renderWaitingHtml('the link', ms)),
+        onWait: (ms, reason) => showResult(renderWaitingHtml('the link', ms, reason)),
       });
     } catch (err) {
       showResult(renderErrorCard('One link for all files', err.message));

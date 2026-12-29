@@ -250,6 +250,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
         ['file list summary', await paintedColor(page, '.file-results summary', 'color'), panel],
         ['file link', await paintedColor(page, '.file-results a', 'color'), panel],
         ['file size', await paintedColor(page, '.file-results .file-size', 'color'), panel],
+        ['file Delete link', await paintedColor(page, '.file-results a.file-delete', 'color'), panel],
       );
       for (const [what, fg, bg] of pairs) {
         const ratio = contrast(fg, bg);

@@ -421,9 +421,12 @@ async fn file_info_shares_the_page_rate_limit() {
     state.lookup_limiter = RateLimiter::new(1);
     let app = test_app(state);
 
-    let reply = send(&app, get(&format!("/{code}"), JSON)).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["code"], code);
+    for _ in 0..3 {
+        let reply = send(&app, get(&format!("/{code}"), JSON)).await;
+        assert_eq!(reply.status, StatusCode::OK, "a hit spends nothing");
+        assert_eq!(reply.json()["code"], code);
+    }
+    send(&app, get("/nope42", JSON)).await; // a miss spends the one lookup
     for uri in [format!("/{code}"), format!("/{code}/victim.txt")] {
         send(&app, get(&uri, JSON))
             .await
@@ -1083,7 +1086,7 @@ const METHODS: [&str; 8] = [
 ];
 // Pages for people and the browser plumbing behind them, outside the API;
 // /static serves their assets
-const HTML_ONLY: [(&str, &str); 9] = [
+const HTML_ONLY: [(&str, &str); 10] = [
     ("/", "get"),
     ("/admin", "get"),
     ("/admin", "post"),
@@ -1091,6 +1094,7 @@ const HTML_ONLY: [(&str, &str); 9] = [
     ("/delete/{code}", "get"),
     ("/delete/{code}", "post"),
     ("/manifest.webmanifest", "get"),
+    ("/share", "get"),
     ("/share", "post"),
     ("/sw.js", "get"),
 ];
@@ -1618,6 +1622,24 @@ async fn responses_match_the_openapi_spec() {
             get(&format!("/zip/{collection}"), CURL),
         )
         .await;
+    let zip_uri = format!("/zip/{collection}");
+    contract
+        .check(
+            &app,
+            "/zip/{code}",
+            request(Method::GET, &zip_uri, &[("range", "bytes=10-")], ""),
+        )
+        .await;
+    for accept in [JSON, CURL] {
+        let past_the_end = [("accept", accept), ("range", "bytes=99999999-")];
+        contract
+            .check(
+                &app,
+                "/zip/{code}",
+                request(Method::GET, &zip_uri, &past_the_end, ""),
+            )
+            .await;
+    }
     for accept in [JSON, CURL] {
         contract
             .check(&app, "/zip/{code}", get("/zip/nope42", accept))
