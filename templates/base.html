@@ -16,8 +16,9 @@
     {#- Browsers fetch a manifest without credentials unless told otherwise,
         which fails behind a proxy's basic auth. -#}
     <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
-    {#- iOS ignores manifest icons and has no share target, but still adds
-        the page to the home screen with this. -#}
+    {#- Safari's Add to Home Screen icon. iOS rounds the corners itself and
+        turns transparent ones black, so it fills the square. iOS has no
+        share target. -#}
     <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v={{ chrome.asset_v }}">
     <link rel="stylesheet" href="/static/app.css?v={{ chrome.asset_v }}">
     {%- block head %}{% endblock %}
