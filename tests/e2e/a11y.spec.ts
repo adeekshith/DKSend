@@ -2,6 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { openWithWorker, shareFromMenu, tempFile } from './share-menu';
 import { startTokenServer, TokenServer, TOKEN } from './token-server';
 
 // Every rule axe runs by default, failing on serious and critical violations.
@@ -32,6 +33,21 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectAccessible(page);
       await page.click('[data-mode-set="text"]');
       await expectAccessible(page);
+    });
+
+    test('the upload page after a share lands, and its share notices', async ({ page }) => {
+      await openWithWorker(page);
+      await shareFromMenu(page, { files: [tempFile('IMG_0001.jpg', 'shared photo')] });
+      await expect(page.locator('#drop-zone span')).toHaveText('IMG_0001.jpg');
+      await expectAccessible(page);
+      await shareFromMenu(page, { title: 'Example', url: 'https://example.com/a' });
+      await expect(page.locator('#text-input')).toHaveValue('Example\nhttps://example.com/a');
+      await expectAccessible(page);
+      for (const status of ['failed', 'unavailable']) {
+        await page.goto(`/?shared=${status}`);
+        await expect(page.locator('[data-result] [role="alert"]')).toBeVisible();
+        await expectAccessible(page);
+      }
     });
 
     test('the upload result', async ({ page }) => {
