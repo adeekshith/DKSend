@@ -5,14 +5,16 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 
 // The shared webServer runs without UPLOAD_TOKEN, so this suite spawns its
-// own token-protected instance on a separate port.
-const PORT = 3100;
-const BASE = `http://127.0.0.1:${PORT}`;
+// own token-protected instance on a separate port, one per worker so that
+// projects running side by side do not share it.
 const TOKEN = 'e2e-upload-token';
 
 let server: ChildProcess;
+let BASE: string;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({}, workerInfo) => {
+  const PORT = 3100 + workerInfo.parallelIndex;
+  BASE = `http://127.0.0.1:${PORT}`;
   const repoRoot = join(__dirname, '../..');
   const bin = process.env.SERVER_BIN || join(repoRoot, 'target/debug/dksend');
   server = spawn(bin, [], {

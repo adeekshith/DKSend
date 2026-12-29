@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { grantClipboard } from './clipboard';
 
 async function uploadAndOpen(page: any, name: string): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'dksend-furn-'));
@@ -16,7 +17,7 @@ async function uploadAndOpen(page: any, name: string): Promise<void> {
 }
 
 test('the curl quickstart can be copied', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await grantClipboard(context);
   await page.goto('/');
   const copy = page.locator('[data-copy-from="#cli-quickstart"]');
   await expect(copy).toBeVisible();
@@ -27,7 +28,7 @@ test('the curl quickstart can be copied', async ({ page, context }) => {
 });
 
 test('the download page curl command can be copied', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await grantClipboard(context);
   await uploadAndOpen(page, 'curlme.txt');
   await page.getByText('Share and verify').click();
   const copy = page.locator('[data-copy-from="#curl-command"]');

@@ -2,11 +2,11 @@ import { test, expect } from '@playwright/test';
 import { writeFileSync, mkdtempSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { grantClipboard } from './clipboard';
 
 test.describe('copy button', () => {
   test('copy button shows feedback', async ({ page, context }) => {
-    // Grant clipboard permissions
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await grantClipboard(context);
 
     await page.goto('/');
 

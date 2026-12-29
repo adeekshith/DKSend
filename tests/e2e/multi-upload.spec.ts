@@ -46,7 +46,10 @@ test.describe('paste and multi-file upload', () => {
     await page.evaluate(() => {
       const data = new DataTransfer();
       data.items.add(new File(['fake png bytes'], 'clipboard.png', { type: 'image/png' }));
-      const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true });
+      // Firefox's ClipboardEvent constructor keeps only the string data, so
+      // the files go on the event itself
+      const event = new ClipboardEvent('paste', { bubbles: true });
+      Object.defineProperty(event, 'clipboardData', { value: data });
       document.dispatchEvent(event);
     });
 

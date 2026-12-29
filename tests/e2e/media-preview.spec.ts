@@ -86,7 +86,7 @@ test('an image is scaled to fit, no wider than the card and no taller than the t
 });
 
 for (const [file, tag, kind] of PLAYERS) {
-  test(`${kind} (${file}): a <${tag}> on the inline URL loads its metadata`, async ({ page }) => {
+  test(`${kind} (${file}): a <${tag}> on the inline URL loads its metadata`, async ({ page, browserName }) => {
     const inlineUrl = await open(page, file, fixture(file));
     const player = page.locator(`.media-preview ${tag}`);
     await expect(player).toHaveAttribute('src', inlineUrl);
@@ -95,7 +95,8 @@ for (const [file, tag, kind] of PLAYERS) {
     await expect.poll(async () => (await metadata(player)).ready).toBeGreaterThanOrEqual(1);
     const { duration, error } = await metadata(player);
     expect(error).toBeNull();
-    expect(duration).toBeGreaterThan(0);
+    // Linux WebKit's GStreamer backend reads no duration from a raw ADTS stream
+    if (!(browserName === 'webkit' && file === 'clip.aac')) expect(duration).toBeGreaterThan(0);
     await expect(metaLine(page)).toHaveText(new RegExp(`^${kind}\\s·\\s`));
   });
 }
@@ -117,7 +118,8 @@ test('a PDF gets Open in browser beside Download, and no embedded viewer', async
 
 // The headless shell has no PDF viewer; full Chromium does, and shows the PDF
 // under the same sandboxing policy as every other inline type.
-test('Open in browser shows the PDF in a new tab, in Chromium with its PDF viewer', async ({ playwright }) => {
+test('Open in browser shows the PDF in a new tab, in Chromium with its PDF viewer', async ({ playwright, browserName }) => {
+  test.skip(browserName !== 'chromium', "it drives Chromium's own viewer, so the Chromium projects run it");
   const browser = await playwright.chromium.launch({ channel: 'chromium' });
   try {
     const context = await browser.newContext({ baseURL: test.info().project.use.baseURL });
