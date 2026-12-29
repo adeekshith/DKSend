@@ -9,13 +9,32 @@ pub const MAX_BYTES: usize = 100 * 1024;
 // Each grammar in static/prism.js with the file names it colours: `*.ext` for
 // an extension, `name.*` for a prefix, or a whole name, all lowercase.
 const LANGUAGES: &[(&str, &[&str])] = &[
-    ("bash", &["*.sh", "*.bash", "*.zsh", ".bashrc", ".bash_profile", ".zshrc", ".profile"]),
+    (
+        "bash",
+        &[
+            "*.sh",
+            "*.bash",
+            "*.zsh",
+            ".bashrc",
+            ".bash_profile",
+            ".zshrc",
+            ".profile",
+        ],
+    ),
     ("c", &["*.c", "*.h"]),
     ("cpp", &["*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx"]),
     ("csharp", &["*.cs"]),
     ("css", &["*.css"]),
     ("diff", &["*.diff", "*.patch"]),
-    ("docker", &["dockerfile", "containerfile", "dockerfile.*", "*.dockerfile"]),
+    (
+        "docker",
+        &[
+            "dockerfile",
+            "containerfile",
+            "dockerfile.*",
+            "*.dockerfile",
+        ],
+    ),
     ("go", &["*.go"]),
     ("ini", &["*.ini", "*.cfg", ".editorconfig", ".gitconfig"]),
     ("java", &["*.java"]),
