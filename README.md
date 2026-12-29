@@ -244,11 +244,19 @@ docker build -f Dockerfile.test -t dksend-unit-tests .
 docker run --rm dksend-unit-tests
 ```
 
-Playwright end-to-end tests:
+Playwright end-to-end tests, on Chromium, Firefox, WebKit and an emulated Pixel 7, plus the axe accessibility scans (`a11y`); add `--project=<name>` after the image name to run one:
 
 ```bash
 docker build -f tests/e2e/Dockerfile -t dksend-e2e .
 docker run --rm dksend-e2e
+docker run --rm dksend-e2e npx playwright test --project=firefox
+```
+
+Smoke test of the release image (needs `curl`, `jq` and `sha256sum`):
+
+```bash
+docker build -t dksend:smoke .
+tests/smoke.sh dksend:smoke
 ```
 
 Run both with Docker Compose:
@@ -276,7 +284,7 @@ Playwright (end-to-end browser tests):
 ```bash
 cd tests/e2e
 npm install
-npx playwright install chromium
+npx playwright install --with-deps
 npx playwright test
 ```
 
@@ -285,6 +293,8 @@ The Playwright tests automatically start the Rust server via `cargo run`. Set `D
 ```bash
 DATA_DIR=/tmp/dksend-test cd tests/e2e && npx playwright test
 ```
+
+CI also runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `npx tsc -p .` and `npx validate-api ../../src/openapi.json` (both from `tests/e2e`), and `cargo deny check`, which reads [deny.toml](deny.toml).
 
 ## Behavior notes
 
