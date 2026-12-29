@@ -184,10 +184,11 @@ if (uploadForm) {
   const tokenInput = document.getElementById('token');
   const textInput = document.getElementById('text-input');
   const modeTabs = uploadForm.querySelectorAll?.('[data-mode-set]') || [];
+  const oneLinkOption = document.getElementById('one-link-option');
+  const oneLinkBox = document.getElementById('one-link');
   // Selected files as { file, name } pairs: paste assigns generated names,
   // everything else keeps the file's own name
   let selectedFiles = [];
-  let cardsHtml = '';
 
   // File vs Text input mode. CSS shows/hides the drop zone and textarea
   // off the form's data-mode attribute (same pattern as data-auth-required).
@@ -215,6 +216,9 @@ if (uploadForm) {
         dropLabel.textContent = `${entries.length} files selected`;
       }
     }
+    if (oneLinkOption) {
+      oneLinkOption.hidden = entries.length < 2;
+    }
     if (filenameInput) {
       // The override names exactly one file; disable it for batches
       if (entries.length > 1) {
@@ -232,7 +236,6 @@ if (uploadForm) {
 
   const resetUploadForm = () => {
     uploadForm.reset();
-    cardsHtml = '';
     setSelectedFiles([]);
     setMode('file');
     if (result) {
@@ -334,34 +337,33 @@ if (uploadForm) {
     return idx === 0 ? `${bytes} ${units[idx]}` : `${size.toFixed(1)} ${units[idx]}`;
   };
 
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
   // XHR instead of fetch: only XMLHttpRequest exposes upload progress events.
   // fetch() upload progress (duplex streaming request bodies) is still
-  // Chromium-only and HTTPS-only as of 2026, so XHR stays.
-  const uploadFile = (file, { name, expires, token, onProgress }) =>
+  // Chromium-only and HTTPS-only as of 2026, so XHR stays. Resolves with the
+  // reply's JSON as { data }, or on a 429 with { retryAfter } in milliseconds.
+  const sendOnce = (method, url, { body = null, headers = {}, onProgress } = {}) =>
     new Promise((resolve, reject) => {
-      const params = new URLSearchParams();
-      if (name) {
-        params.set('name', name);
-      }
-      if (expires) {
-        params.set('expires', expires);
-      }
       const xhr = new XMLHttpRequest();
-      xhr.open('PUT', '/?' + params.toString());
-      if (token) {
-        // X-Upload-Token instead of Authorization: reverse proxies with
-        // auth middleware intercept Authorization and reject the request
-        // with their own non-JSON error page
-        xhr.setRequestHeader('X-Upload-Token', token);
+      xhr.open(method, url);
+      for (const [name, value] of Object.entries(headers)) {
+        xhr.setRequestHeader(name, value);
       }
-      if (xhr.upload) {
+      if (xhr.upload && onProgress) {
         xhr.upload.onprogress = (event) => {
-          if (event.lengthComputable && onProgress) {
+          if (event.lengthComputable) {
             onProgress(event.loaded, event.total);
           }
         };
       }
       xhr.onload = () => {
+        if (xhr.status === 429) {
+          // Whole seconds; a reply without one waits a second
+          const seconds = Number(xhr.getResponseHeader?.('Retry-After')) || 1;
+          resolve({ retryAfter: Math.max(1, seconds) * 1000 });
+          return;
+        }
         let data;
         try {
           data = JSON.parse(xhr.responseText);
@@ -370,14 +372,57 @@ if (uploadForm) {
           return;
         }
         if (data.success) {
-          resolve(data);
+          resolve({ data });
         } else {
           reject(new Error(data.error?.message || 'Upload failed'));
         }
       };
       xhr.onerror = () => reject(new Error('Network error during upload'));
-      xhr.send(file);
+      xhr.send(body);
     });
+
+  // A rate-limited request waits out the server's Retry-After and goes again,
+  // so a big batch slows to the server's pace instead of losing its last files
+  const MAX_ATTEMPTS = 10;
+  const request = async (method, url, options) => {
+    for (let attempt = 1; ; attempt += 1) {
+      const { data, retryAfter } = await sendOnce(method, url, options);
+      if (data) {
+        return data;
+      }
+      if (attempt === MAX_ATTEMPTS) {
+        throw new Error('Too many requests. Try again shortly.');
+      }
+      options.onWait?.(retryAfter);
+      await sleep(retryAfter);
+    }
+  };
+
+  // X-Upload-Token instead of Authorization: reverse proxies with auth
+  // middleware intercept Authorization and reject the request with their own
+  // non-JSON error page
+  const tokenHeaders = (token) => (token ? { 'X-Upload-Token': token } : {});
+
+  const uploadFile = (file, { name, expires, token, collection, onProgress, onWait }) => {
+    const params = new URLSearchParams();
+    if (name) {
+      params.set('name', name);
+    }
+    const headers = tokenHeaders(token);
+    if (collection) {
+      // A file in a collection expires with it, so it sends no expiry
+      params.set('collection', collection.code);
+      headers['X-Collection-Token'] = collection.delete_token;
+    } else if (expires) {
+      params.set('expires', expires);
+    }
+    return request('PUT', '/?' + params.toString(), { body: file, headers, onProgress, onWait });
+  };
+
+  const createCollection = ({ expires, token, onWait }) => {
+    const query = expires ? '?' + new URLSearchParams({ expires }).toString() : '';
+    return request('POST', '/collections' + query, { headers: tokenHeaders(token), onWait });
+  };
 
   const renderProgressHtml = (label, loaded, total) => {
     const pct = total ? Math.floor((loaded / total) * 100) : 0;
@@ -389,6 +434,13 @@ if (uploadForm) {
       </div>
     `;
   };
+
+  const renderWaitingHtml = (label, ms) => `
+      <div class="upload-progress" role="status" aria-live="polite">
+        <p>Waiting for the server…</p>
+        <span class="progress-text">It asked for a pause. Retrying ${escapeHtml(label)} in ${Math.round(ms / 1000)} s.</span>
+      </div>
+    `;
 
   const renderResultCard = (data) => {
     // The server-side expiry clamp is an adjustment, not a failure.
@@ -432,6 +484,50 @@ if (uploadForm) {
     </div>
   `;
 
+  const filesLabel = (count) => (count === 1 ? '1 file' : `${count} files`);
+
+  const renderFileResult = ({ name, data, error }) =>
+    error
+      ? `<li><strong>${escapeHtml(name)}</strong> <span class="notice-danger">${escapeHtml(error)}</span></li>`
+      : `<li><a href="${escapeHtml(data.download_page_url)}" target="_blank" rel="noopener">${escapeHtml(data.filename)}</a> <span class="file-size">${humanSize(data.size_bytes)}</span></li>`;
+
+  // One card for the batch: the collection's link, its QR and Delete all, and
+  // folded under them each file's result, failures first
+  const renderCollectionCard = (collection, results) => {
+    const failed = results.filter((outcome) => outcome.error);
+    const uploaded = results.filter((outcome) => outcome.data);
+    const total = uploaded.reduce((sum, { data }) => sum + data.size_bytes, 0);
+    const warning = collection.warning ? `<p class="notice-warn">${escapeHtml(collection.warning)}</p>` : '';
+    const failures = failed.length ? ` · <span class="notice-danger">${failed.length} failed</span>` : '';
+    return `
+      <div class="file-card">
+        <p><strong>${filesLabel(uploaded.length)}</strong> (${humanSize(total)}), one link</p>
+        ${warning}
+        <div class="result-actions">
+          <a class="btn btn-secondary" href="${escapeHtml(collection.page_url)}" target="_blank" rel="noopener">Open collection page</a>
+        </div>
+        <div class="qr-block" role="img" aria-label="QR code for this share link">${qrSvgTag(collection.page_url)}</div>
+        <div class="link-list">
+          <div class="link-row">
+            <span class="row-label">Page</span>
+            <input type="text" readonly value="${escapeHtml(collection.page_url)}">
+            <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.page_url)}">Copy</button>
+          </div>
+          <div class="link-row">
+            <span class="row-label">Delete all</span>
+            <input type="text" readonly value="${escapeHtml(collection.delete_url)}">
+            <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.delete_url)}">Copy</button>
+          </div>
+        </div>
+        <p class="result-note">Anyone with the Delete all link can delete every file here.</p>
+        <details class="file-results">
+          <summary>${filesLabel(results.length)}${failures}</summary>
+          <ul>${[...failed, ...uploaded].map(renderFileResult).join('')}</ul>
+        </details>
+      </div>
+    `;
+  };
+
   // Exactly one h3 and one reset button regardless of file count
   const renderSummaryHtml = () => `
     <h3>Uploaded</h3>
@@ -439,6 +535,88 @@ if (uploadForm) {
       <button type="button" class="btn btn-secondary" data-reset>Upload another file</button>
     </div>
   `;
+
+  const showResult = (html) => {
+    if (result) {
+      result.innerHTML = html;
+    }
+  };
+
+  // Uploads one file while `show` draws its progress, or its wait when the
+  // server is rate limiting. Never throws: returns { name, data } or { name, error }.
+  const uploadOne = async ({ file, name, label }, options, show) => {
+    if (file.size > MAX_FILE_SIZE) {
+      return { name, error: `File is too large (${humanSize(file.size)}). Maximum size is ${humanSize(MAX_FILE_SIZE)}.` };
+    }
+    show(renderProgressHtml(label, 0, file.size));
+    // Rewriting result.innerHTML re-parses every already-finished card,
+    // rebuilding their QR <svg>s and inputs and dropping any selection the
+    // user had in them. xhr fires progress far more often than the display
+    // changes, so only redraw when the percentage the user sees actually
+    // moves: for a large upload that is at most 101 redraws instead of one
+    // per network chunk.
+    let lastPct = -1;
+    try {
+      const data = await uploadFile(file, {
+        ...options,
+        name,
+        onProgress: (loaded, total) => {
+          const pct = total ? Math.floor((loaded / total) * 100) : 0;
+          if (pct === lastPct) {
+            return;
+          }
+          lastPct = pct;
+          show(renderProgressHtml(label, loaded, total));
+        },
+        onWait: (ms) => {
+          lastPct = -1;
+          show(renderWaitingHtml(label, ms));
+        },
+      });
+      return { name, data };
+    } catch (err) {
+      return { name, error: err.message };
+    }
+  };
+
+  // One card per file, each drawn as soon as its file finishes
+  const uploadSeparately = async (items, options) => {
+    let cardsHtml = '';
+    let uploaded = 0;
+    for (const item of items) {
+      const outcome = await uploadOne(item, options, (progress) => showResult(progress + cardsHtml));
+      // One failed file must not abort the rest of the batch
+      cardsHtml += outcome.data ? renderResultCard(outcome.data) : renderErrorCard(outcome.name, outcome.error);
+      uploaded += outcome.data ? 1 : 0;
+      showResult(cardsHtml);
+    }
+    showResult((uploaded > 0 ? renderSummaryHtml() : '') + cardsHtml);
+    return uploaded > 0;
+  };
+
+  // A collection first, then each file into it, then one card for them all
+  const uploadAsCollection = async (items, options) => {
+    let collection;
+    try {
+      collection = await createCollection({
+        ...options,
+        onWait: (ms) => showResult(renderWaitingHtml('the link', ms)),
+      });
+    } catch (err) {
+      showResult(renderErrorCard('One link for all files', err.message));
+      return false;
+    }
+    const results = [];
+    for (const item of items) {
+      results.push(await uploadOne(item, { ...options, collection }, showResult));
+    }
+    if (!results.some((outcome) => outcome.data)) {
+      showResult(results.map((outcome) => renderErrorCard(outcome.name, outcome.error)).join(''));
+      return false;
+    }
+    showResult(renderSummaryHtml() + renderCollectionCard(collection, results));
+    return true;
+  };
 
   uploadForm.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -462,9 +640,13 @@ if (uploadForm) {
       return;
     }
 
-    const token = (tokenInput?.value || '').trim();
-    cardsHtml = '';
-    let successCount = 0;
+    const items = entries.map(({ file, name }, index) => {
+      // The override only ever applies to a single selected file
+      const fileName = entries.length === 1 && override ? override : name || file.name;
+      const label = entries.length > 1 ? `${fileName} (file ${index + 1} of ${entries.length})` : fileName;
+      return { file, name: fileName, label };
+    });
+    const options = { expires: expirySelect?.value || '', token: (tokenInput?.value || '').trim() };
 
     if (result) {
       result.classList.remove('hidden');
@@ -474,62 +656,9 @@ if (uploadForm) {
       submitButton.textContent = 'Uploading...';
     }
 
-    for (let i = 0; i < entries.length; i++) {
-      const { file } = entries[i];
-      // The override only ever applies to a single selected file
-      const name = entries.length === 1 && override ? override : entries[i].name || file.name;
-      const label = entries.length > 1 ? `${name} (file ${i + 1} of ${entries.length})` : name;
-
-      if (file.size > MAX_FILE_SIZE) {
-        cardsHtml += renderErrorCard(
-          name,
-          `File is too large (${humanSize(file.size)}). Maximum size is ${humanSize(MAX_FILE_SIZE)}.`,
-        );
-        if (result) {
-          result.innerHTML = cardsHtml;
-        }
-        continue;
-      }
-
-      if (result) {
-        result.innerHTML = renderProgressHtml(label, 0, file.size) + cardsHtml;
-      }
-      // Rewriting result.innerHTML re-parses every already-finished card,
-      // rebuilding their QR <svg>s and inputs and dropping any selection the
-      // user had in them. xhr fires progress far more often than the display
-      // changes, so only redraw when the percentage the user sees actually
-      // moves: for a large upload that is at most 101 redraws instead of one
-      // per network chunk.
-      let lastPct = -1;
-      try {
-        const data = await uploadFile(file, {
-          name,
-          expires: expirySelect?.value || '',
-          token,
-          onProgress: (loaded, total) => {
-            const pct = total ? Math.floor((loaded / total) * 100) : 0;
-            if (!result || pct === lastPct) {
-              return;
-            }
-            lastPct = pct;
-            result.innerHTML = renderProgressHtml(label, loaded, total) + cardsHtml;
-          },
-        });
-        successCount += 1;
-        cardsHtml += renderResultCard(data);
-      } catch (err) {
-        // One failed file must not abort the rest of the batch
-        cardsHtml += renderErrorCard(name, err.message);
-      }
-      if (result) {
-        result.innerHTML = cardsHtml;
-      }
-    }
-
-    if (result) {
-      result.innerHTML = (successCount > 0 ? renderSummaryHtml() : '') + cardsHtml;
-    }
-    if (successCount > 0) {
+    const oneLink = items.length > 1 && oneLinkBox?.checked;
+    const succeeded = await (oneLink ? uploadAsCollection(items, options) : uploadSeparately(items, options));
+    if (succeeded) {
       uploadForm.classList.add('hidden');
       result?.scrollIntoView?.({ block: 'nearest' });
     }
