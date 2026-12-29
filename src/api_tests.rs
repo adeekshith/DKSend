@@ -318,9 +318,12 @@ async fn file_info_shares_the_page_rate_limit() {
     state.lookup_limiter = RateLimiter::new(1);
     let app = test_app(state);
 
-    let reply = send(&app, get(&format!("/{code}"), JSON)).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["code"], code);
+    for _ in 0..3 {
+        let reply = send(&app, get(&format!("/{code}"), JSON)).await;
+        assert_eq!(reply.status, StatusCode::OK, "a hit spends nothing");
+        assert_eq!(reply.json()["code"], code);
+    }
+    send(&app, get("/nope42", JSON)).await; // a miss spends the one lookup
     for uri in [format!("/{code}"), format!("/{code}/victim.txt")] {
         send(&app, get(&uri, JSON)).await.assert_json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
         let reply = send(&app, get(&uri, BROWSER)).await;

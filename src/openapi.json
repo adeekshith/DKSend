@@ -246,7 +246,7 @@
         "tags": ["collections"],
         "operationId": "downloadCollection",
         "summary": "Download a collection as one zip",
-        "description": "Every file in the collection, uncompressed (stored) in a zip built as it is sent, with ZIP64 records once it passes 4 GiB. Entries are named after their files, with `/`, `\\` and `:` replaced by `_`, and a repeated name, ignoring case, numbered: `a.jpg`, `a (2).jpg`. The whole archive counts as one lookup for `RATE_LIMIT_LOOKUPS_PER_MIN`. It cannot be resumed: send no `Range`. HEAD answers with the same headers and no body.",
+        "description": "Every file in the collection, uncompressed (stored) in a zip built as it is sent, with ZIP64 records once it passes 4 GiB. Entries are named after their files, with `/`, `\\` and `:` replaced by `_`, and a repeated name, ignoring case, numbered: `a.jpg`, `a (2).jpg`. Like every lookup it is refused while this client IP owes `RATE_LIMIT_LOOKUPS_PER_MIN`, but it spends from it only if it finds nothing. It cannot be resumed: send no `Range`. HEAD answers with the same headers and no body.",
         "parameters": [{ "$ref": "#/components/parameters/Code" }],
         "responses": {
           "200": {
@@ -535,7 +535,7 @@
     "requestBodies": {
       "Upload": {
         "required": true,
-        "description": "The file's bytes, unencoded. Any `Content-Type` is accepted and ignored.",
+        "description": "The file's bytes, unencoded. Any `Content-Type` is accepted and ignored. When an upload is refused before it is stored (401, 403, 404, 410, 413, 429 and the like), up to `MAX_FILE_SIZE` of the body is read and dropped first, so a browser still sending sees the reply; with `Expect: 100-continue` the reply comes before any body is sent.",
         "content": { "application/octet-stream": {} }
       }
     },
@@ -646,7 +646,7 @@
         }
       },
       "PageRateLimited": {
-        "description": "`RATE_LIMITED`: over `RATE_LIMIT_LOOKUPS_PER_MIN` for this client IP, shared with raw downloads.",
+        "description": "`RATE_LIMITED`: this client IP has spent `RATE_LIMIT_LOOKUPS_PER_MIN`, shared with raw downloads. Only lookups that find nothing (404 or 410) spend from it; a lookup that finds the file costs nothing.",
         "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
@@ -707,7 +707,7 @@
         }
       },
       "DownloadRateLimited": {
-        "description": "`RATE_LIMITED`: over `RATE_LIMIT_LOOKUPS_PER_MIN` for this client IP, shared with download pages.",
+        "description": "`RATE_LIMITED`: this client IP has spent `RATE_LIMIT_LOOKUPS_PER_MIN`, shared with download pages. Only lookups that find nothing (404 or 410) spend from it; a download, Range requests included, costs nothing.",
         "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },

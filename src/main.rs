@@ -2,6 +2,7 @@ use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, Method, Request, StatusCode, Uri},
+    middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, get_service, post},
     Router,
@@ -146,6 +147,37 @@ impl RateLimiter {
     }
 
     fn acquire_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        self.check_at(key, now)?;
+        self.charge_at(key, now);
+        Ok(())
+    }
+
+    // Like acquire, without spending
+    fn check(&self, key: &str) -> Result<(), Duration> {
+        self.check_at(key, Instant::now())
+    }
+
+    fn check_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        let refill = self.refill_per_sec;
+        self.with_bucket(key, now, |bucket| match bucket.tokens {
+            tokens if tokens >= 1.0 => Ok(()),
+            tokens => Err(Duration::from_secs_f64((1.0 - tokens) / refill)),
+        })
+    }
+
+    // Spends a request whether or not one is left: requests that passed the
+    // check together all pay, so a burst runs the bucket into debt and waits
+    // it off rather than slipping through
+    fn charge(&self, key: &str) {
+        self.charge_at(key, Instant::now());
+    }
+
+    fn charge_at(&self, key: &str, now: Instant) {
+        self.with_bucket(key, now, |bucket| bucket.tokens -= 1.0);
+    }
+
+    // The key's bucket, refilled up to now
+    fn with_bucket<T>(&self, key: &str, now: Instant, use_bucket: impl FnOnce(&mut Bucket) -> T) -> T {
         let mut buckets = self.buckets.lock().unwrap_or_else(|err| err.into_inner());
         if buckets.len() > 10_000 {
             // A fully refilled bucket behaves like a fresh one, so it can go
@@ -163,18 +195,37 @@ impl RateLimiter {
         let elapsed = now.duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
         bucket.last = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(Duration::from_secs_f64((1.0 - bucket.tokens) / self.refill_per_sec))
-        }
+        use_bucket(bucket)
     }
 }
 
-// How long `key` must wait, if the limiter is on and its bucket is empty
+// How long `key` must wait, if the limiter is on and its bucket is empty;
+// spends a request otherwise
 fn throttled(limiter: &Option<RateLimiter>, key: &str) -> Option<Duration> {
     limiter.as_ref()?.acquire(key).err()
+}
+
+// The same check without spending: lookups pay only for misses (charge_misses)
+fn blocked(limiter: &Option<RateLimiter>, key: &str) -> Option<Duration> {
+    limiter.as_ref()?.check(key).err()
+}
+
+// Guessing share codes only ever finds nothing, so only a 404 or 410 spends
+// lookup tokens. A recipient loading a collection's thumbnails, or resuming a
+// download with Range requests, finds what it asks for and pays nothing. The
+// lookup handlers still turn away a client whose misses emptied its bucket.
+async fn charge_misses(
+    State(state): State<AppState>,
+    ClientAddr(client_addr): ClientAddr,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let client = client_ip(request.headers(), client_addr.as_ref(), &state.config.trusted_proxies);
+    let response = next.run(request).await;
+    if let (Some(limiter), StatusCode::NOT_FOUND | StatusCode::GONE) = (&state.lookup_limiter, response.status()) {
+        limiter.charge(&client);
+    }
+    response
 }
 
 // A TRUSTED_PROXIES entry: an address and prefix length (a bare IP is a /32 or /128)
@@ -579,6 +630,7 @@ async fn shutdown_signal() {
 const STATIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 fn build_router(state: AppState) -> Router {
+    let misses = axum::middleware::from_fn_with_state(state.clone(), charge_misses);
     let static_service = get_service(ServeDir::new("static")).layer(
         SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
@@ -618,6 +670,7 @@ fn build_router(state: AppState) -> Router {
         .fallback(unrouted_path)
         .method_not_allowed_fallback(unrouted_method)
         .with_state(state)
+        .layer(misses)
         // Pages are never cacheable: they carry expiry countdowns and, on the
         // delete-confirm and admin pages, a token. Inner layers have already
         // set their own value by the time this runs, so if_not_present leaves
@@ -891,6 +944,18 @@ async fn joinable_collection(
     Ok(collection)
 }
 
+// What an upload has settled before its first byte is read
+struct PreparedUpload {
+    collection: Option<CollectionRecord>,
+    storage_left: Option<u64>,
+    filename: String,
+    lifetime: Duration,
+    warning: Option<String>,
+    code: String,
+    file_path: PathBuf,
+    file: File,
+}
+
 async fn handle_upload(
     state: AppState,
     client_addr: Option<SocketAddr>,
@@ -900,19 +965,47 @@ async fn handle_upload(
 ) -> Response {
     let response_mode = upload_response_mode(&headers, &params);
     let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    match prepare_upload(&state, &headers, &params, &client, response_mode).await {
+        Ok(prepared) => store_upload(&state, &headers, &client, response_mode, prepared, body).await,
+        Err(refused) => {
+            discard_unread_body(&headers, body, state.config.max_file_size).await;
+            refused
+        }
+    }
+}
 
-    if let Some(refused) = refuse_upload(&state, &headers, &client, response_mode, "upload") {
-        return refused;
+// Firefox and Safari, still sending a body when an early reply arrives, see
+// the closed connection instead of the reply, so a refused upload's body is
+// read first. A client that sent Expect: 100-continue, as curl does, has
+// sent none: it waits for this reply.
+async fn discard_unread_body(headers: &HeaderMap, body: Body, limit: u64) {
+    let waiting = headers
+        .get(header::EXPECT)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    if !waiting {
+        discard_body(body, limit).await;
+    }
+}
+
+// Every check that can refuse an upload before its body is read
+async fn prepare_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &UploadQuery,
+    client: &str,
+    response_mode: UploadResponseMode,
+) -> Result<PreparedUpload, Response> {
+    if let Some(refused) = refuse_upload(state, headers, client, response_mode, "upload") {
+        return Err(refused);
     }
 
-    // Checked before the body is read, so a refused file costs no bandwidth
     let collection = match params.collection.as_deref().filter(|code| !code.is_empty()) {
         None => None,
-        Some(code) => match joinable_collection(&state, code, &headers).await {
+        Some(code) => match joinable_collection(state, code, headers).await {
             Ok(collection) => Some(collection),
             Err((status, code, message)) => {
-                log_access(&state.config, "upload", &[("ip", &client), ("status", status.as_str())]);
-                return upload_error(response_mode, status, code, message);
+                log_access(&state.config, "upload", &[("ip", client), ("status", status.as_str())]);
+                return Err(upload_error(response_mode, status, code, message));
             }
         },
     };
@@ -923,33 +1016,33 @@ async fn handle_upload(
         Some(value) => match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
             Some(length) => Some(length),
             None => {
-                return upload_error(
+                return Err(upload_error(
                     response_mode,
                     StatusCode::BAD_REQUEST,
                     "CONTENT_LENGTH_INVALID",
                     "Content-Length must be a valid number.",
-                )
+                ))
             }
         },
         None => None,
     };
 
     if content_length == Some(0) {
-        return upload_error(
+        return Err(upload_error(
             response_mode,
             StatusCode::BAD_REQUEST,
             "FILE_EMPTY",
             "Cannot upload an empty file.",
-        );
+        ));
     }
 
     if content_length.is_some_and(|length| length > state.config.max_file_size) {
-        return upload_error(
+        return Err(upload_error(
             response_mode,
             StatusCode::PAYLOAD_TOO_LARGE,
             "FILE_TOO_LARGE",
             "File exceeds the configured size limit.",
-        );
+        ));
     }
 
     // Usage is summed from the DB rather than the filesystem: every live file
@@ -965,17 +1058,17 @@ async fn handle_upload(
         {
             Ok(value) => value.max(0) as u64,
             Err(_) => {
-                return upload_error(
+                return Err(upload_error(
                     response_mode,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "STORAGE_CHECK_FAILED",
                     "Could not check storage usage.",
-                )
+                ))
             }
         };
         let left = cap.saturating_sub(used);
         if content_length.is_some_and(|length| length > left) {
-            return storage_full(&state.config, response_mode, &client);
+            return Err(storage_full(&state.config, response_mode, client));
         }
         Some(left)
     } else {
@@ -991,12 +1084,12 @@ async fn handle_upload(
         None => match requested_lifetime(params.expires.as_deref(), &state.config) {
             Some(requested) => requested,
             None => {
-                return upload_error(
+                return Err(upload_error(
                     response_mode,
                     StatusCode::BAD_REQUEST,
                     "EXPIRY_INVALID",
                     EXPIRY_FORMAT,
-                )
+                ))
             }
         },
     };
@@ -1004,28 +1097,40 @@ async fn handle_upload(
     let code = match generate_code(&state.pool, &state.config).await {
         Ok(code) => code,
         Err(_) => {
-            return upload_error(
+            return Err(upload_error(
                 response_mode,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CODE_GENERATION_FAILED",
                 "Could not allocate a share code. Please retry.",
-            )
+            ))
         }
     };
 
     let file_path = upload_file_path(&state.config, &code);
-    let mut file = match File::create(&file_path).await {
+    let file = match File::create(&file_path).await {
         Ok(file) => file,
         Err(_) => {
-            return upload_error(
+            return Err(upload_error(
                 response_mode,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "FILE_STORE_FAILED",
                 "Could not store the uploaded file.",
-            )
+            ))
         }
     };
 
+    Ok(PreparedUpload { collection, storage_left, filename, lifetime, warning, code, file_path, file })
+}
+
+async fn store_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    client: &str,
+    response_mode: UploadResponseMode,
+    prepared: PreparedUpload,
+    body: Body,
+) -> Response {
+    let PreparedUpload { collection, storage_left, filename, lifetime, warning, code, file_path, mut file } = prepared;
     let mut size_written: u64 = 0;
     let mut hasher = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
@@ -1160,7 +1265,7 @@ async fn handle_upload(
 
     let size = size_written.to_string();
     let mut fields = vec![
-        ("ip", client.as_str()),
+        ("ip", client),
         ("status", "201"),
         ("code", record.code.as_str()),
         ("size", size.as_str()),
@@ -1462,7 +1567,7 @@ async fn download_page(
     let json = prefers_json(&headers);
     let html = |status, message: &str| html_error(status, message, &state.config);
 
-    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+    if let Some(wait) = blocked(&state.lookup_limiter, &client) {
         log_access(&state.config, "page", &[("ip", &client), ("status", "429")]);
         return rate_limited(
             negotiated_error(
@@ -1626,7 +1731,7 @@ async fn collection_zip(
         negotiated_error(json, StatusCode::INTERNAL_SERVER_ERROR, "SERVER_ERROR", "Server error.", plain_error)
     };
 
-    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+    if let Some(wait) = blocked(&state.lookup_limiter, &client) {
         log("429");
         return rate_limited(
             negotiated_error(
@@ -1737,7 +1842,7 @@ async fn raw_download(
         negotiated_error(json, StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", plain_error)
     };
 
-    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+    if let Some(wait) = blocked(&state.lookup_limiter, &client) {
         log_access(&state.config, "download", &[("ip", &client), ("status", "429")]);
         return rate_limited(
             negotiated_error(
@@ -3335,6 +3440,8 @@ fn tile_kind(name: &str, kind: Option<&'static FileKind>) -> String {
 mod api_tests;
 #[cfg(test)]
 mod collection_tests;
+#[cfg(test)]
+mod limit_tests;
 
 #[cfg(test)]
 mod tests {
