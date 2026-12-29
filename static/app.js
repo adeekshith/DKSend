@@ -177,6 +177,45 @@ document.addEventListener('click', async (event) => {
   setButtonState(button, ok);
 });
 
+// Shares from the system Share menu, as sw.js stores them under these names
+const SHARE_CACHE = 'dksend-share';
+const SHARE_INDEX = '/share-target/index';
+const SHARE_NOTICES = {
+  failed: "Your browser couldn't keep what you shared, most likely because it is bigger than the storage the browser has free. Choose the file here instead.",
+  unavailable: "The share didn't come through because sharing wasn't set up in this browser yet. Share again, or choose the file here.",
+};
+
+// Apps split a share across title, text and url differently (Android puts a
+// page's link in text), so keep each part once, in that order.
+const sharedText = ({ title, text, url }) => {
+  const kept = [];
+  for (const part of [title, text, url]) {
+    const trimmed = (part || '').trim();
+    if (trimmed && !kept.some((earlier) => earlier.includes(trimmed))) {
+      kept.push(trimmed);
+    }
+  }
+  return kept.join('\n');
+};
+
+// Reads the stored share and deletes it, so it fills the form only once.
+// null when nothing is stored.
+const takeShare = async (cacheStorage) => {
+  const cache = await cacheStorage.open(SHARE_CACHE);
+  const indexResponse = await cache.match(SHARE_INDEX);
+  if (!indexResponse) {
+    return null;
+  }
+  const index = await indexResponse.json();
+  const files = [];
+  for (const { key, name, type } of index.files) {
+    const blob = await (await cache.match(key)).blob();
+    files.push(new File([blob], name, { type }));
+  }
+  await cacheStorage.delete(SHARE_CACHE);
+  return { files, text: sharedText(index) };
+};
+
 if (uploadForm) {
   const fileInput = document.getElementById('file');
   const filenameInput = document.getElementById('filename');
@@ -317,6 +356,42 @@ if (uploadForm) {
       Array.from(files).map((file) => ({ file, name: pastedFilename(file.type) })),
     );
   });
+
+  // Install and Share-to: the worker (sw.js) makes the page installable and
+  // catches shares from the system Share menu, which land here as ?shared=.
+  // The sender still picks expiry and token and presses Upload.
+  const showShareNotice = (message) => {
+    if (result) {
+      result.innerHTML = `<p class="notice-danger" role="alert">${escapeHtml(message)}</p>`;
+      result.classList.remove('hidden');
+    }
+  };
+
+  const loadShare = async (status) => {
+    if (status !== '1') {
+      showShareNotice(SHARE_NOTICES[status] || SHARE_NOTICES.failed);
+      return;
+    }
+    try {
+      const share = await takeShare(window.caches);
+      if (share?.files.length) {
+        setMode('file');
+        setSelectedFiles(wrapFiles(share.files));
+      } else if (share?.text && textInput) {
+        setMode('text');
+        textInput.value = share.text;
+      }
+    } catch (_) {
+      showShareNotice(SHARE_NOTICES.failed);
+    }
+  };
+
+  navigator.serviceWorker?.register('/sw.js').catch(() => {});
+  const shareStatus = new URLSearchParams(window.location?.search).get('shared');
+  if (shareStatus) {
+    window.history?.replaceState(null, '', '/');
+    loadShare(shareStatus);
+  }
 
   // Server injects its real limit via data-max-file-size; the constant is
   // only a fallback if the attribute is missing
