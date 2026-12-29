@@ -111,8 +111,13 @@ function makeDom() {
   uploadForm.dataset.mode = 'file';
   uploadForm.children.push(submitBtn);
   const resultDiv = new MockElement('div', { id: 'result' });
+  const oneLinkOption = new MockElement('label', { id: 'one-link-option' });
+  oneLinkOption.hidden = true;
+  // Off here, unlike the page, so the batch tests above keep one card per file
+  const oneLink = new MockElement('input', { id: 'one-link', type: 'checkbox' });
+  oneLink.checked = false;
 
-  const elements = { 'upload-form': uploadForm, file: fileInput, 'drop-zone': dropZone, filename: filenameInput, expiry: expirySelect, token: tokenInput, 'text-input': textInput, result: resultDiv };
+  const elements = { 'upload-form': uploadForm, file: fileInput, 'drop-zone': dropZone, filename: filenameInput, expiry: expirySelect, token: tokenInput, 'text-input': textInput, result: resultDiv, 'one-link-option': oneLinkOption, 'one-link': oneLink };
 
   const document = {
     getElementById(id) { return elements[id] || null; },
@@ -130,7 +135,7 @@ function makeDom() {
     execCommand() { return true; },
   };
 
-  return { document, uploadForm, fileInput, dropZone, filenameInput, expirySelect, tokenInput, textInput, resultDiv, spanEl, submitBtn };
+  return { document, uploadForm, fileInput, dropZone, filenameInput, expirySelect, tokenInput, textInput, resultDiv, spanEl, submitBtn, oneLinkOption, oneLink };
 }
 
 const SUCCESS_JSON = {
@@ -172,12 +177,16 @@ function makeFakeXhrClass(getResponse, manual) {
     respond(reply) {
       const r = reply || getResponse();
       this.status = r.status ?? 200;
+      this.responseHeaders = r.headers || {};
       // r.raw simulates a non-JSON reply (e.g. a reverse proxy error page)
       this.responseText = r.raw !== undefined ? r.raw : JSON.stringify(r.json);
       this.onload?.();
     }
     fail() {
       this.onerror?.();
+    }
+    getResponseHeader(name) {
+      return this.responseHeaders?.[name] ?? null;
     }
   }
   FakeXHR.instances = instances;
@@ -809,7 +818,184 @@ describe('drag and drop upload', () => {
   });
 });
 
+describe('one link for many files', () => {
+  const COLLECTION_JSON = {
+    success: true,
+    code: 'col123',
+    page_url: 'http://localhost/col123',
+    zip_url: 'http://localhost/zip/col123',
+    delete_token: 'coltokcoltokcoltokcoltokcoltok12',
+    delete_url: 'http://localhost/delete/col123?token=coltokcoltokcoltokcoltokcoltok12',
+    expires_at: '2026-12-30T00:00:00+00:00',
+    expires_in_seconds: 86400,
+    warning: null,
+  };
+  const fileJson = (name, size) => ({ ...SUCCESS_JSON, filename: name, size_bytes: size, download_page_url: `http://localhost/${name}` });
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  const pick = (dom, files) => {
+    dom.fileInput.files = files;
+    dom.fileInput.dispatchEvent(makeEvent('change'));
+  };
+
+  it('offers the option only once more than one file is picked', () => {
+    const dom = makeDom();
+    loadApp(dom);
+    pick(dom, [{ name: 'a.txt', size: 1 }, { name: 'b.txt', size: 1 }]);
+    assert.equal(dom.oneLinkOption.hidden, false);
+    pick(dom, [{ name: 'a.txt', size: 1 }]);
+    assert.equal(dom.oneLinkOption.hidden, true);
+  });
+
+  it('creates a collection, then puts each file into it with its token', async () => {
+    const dom = makeDom();
+    const ctx = loadApp(dom, {
+      responses: [
+        { status: 201, json: COLLECTION_JSON },
+        { status: 201, json: fileJson('a.txt', 10) },
+        { status: 201, json: fileJson('b.txt', 20) },
+      ],
+    });
+    dom.oneLink.checked = true;
+    dom.expirySelect.value = '1h';
+    dom.tokenInput.value = 'up-token';
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.txt', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+
+    const [create, first, second] = ctx.instances;
+    assert.equal(create.method, 'POST');
+    assert.equal(create.url, '/collections?expires=1h');
+    assert.equal(create.requestHeaders['X-Upload-Token'], 'up-token');
+    for (const [xhr, name] of [[first, 'a.txt'], [second, 'b.txt']]) {
+      assert.equal(xhr.method, 'PUT');
+      assert.ok(xhr.url.includes(`name=${name}`) && xhr.url.includes('collection=col123'), xhr.url);
+      assert.ok(!xhr.url.includes('expires='), 'a member expires with its collection');
+      assert.equal(xhr.requestHeaders['X-Collection-Token'], COLLECTION_JSON.delete_token);
+      assert.equal(xhr.requestHeaders['X-Upload-Token'], 'up-token');
+    }
+  });
+
+  it('shows one card: the link, its QR, Delete all with its note, and the files folded below', async () => {
+    const dom = makeDom();
+    loadApp(dom, {
+      window: { qrcode: () => ({ addData() {}, make() {}, createSvgTag: () => '<svg data-test="qr"></svg>' }) },
+      responses: [
+        { status: 201, json: COLLECTION_JSON },
+        { status: 201, json: fileJson('a.txt', 10) },
+        { status: 413, json: { success: false, error: { message: 'too big' } } },
+        { status: 201, json: fileJson('c.txt', 30) },
+      ],
+    });
+    dom.oneLink.checked = true;
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.bin', size: 20 }, { name: 'c.txt', size: 30 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+
+    const html = dom.resultDiv.innerHTML;
+    assert.equal((html.match(/class="file-card"/g) || []).length, 1, 'one card for the batch');
+    assert.ok(html.includes('<h3>Uploaded</h3>'));
+    assert.ok(html.includes('<strong>2 files</strong> (40 B), one link'), html);
+    assert.ok(html.includes('data-copy="http://localhost/col123"'), 'the collection link is copyable');
+    assert.ok(html.includes('data-test="qr"'), 'the card has a QR code');
+    assert.ok(html.includes('>Delete all<') && html.includes(`data-copy="${COLLECTION_JSON.delete_url}"`));
+    assert.ok(html.includes('Anyone with the Delete all link can delete every file here.'));
+    assert.ok(/<details class="file-results">\s*<summary>3 files · <span class="notice-danger">1 failed<\/span><\/summary>/.test(html), html);
+    const listed = html.slice(html.indexOf('<ul>'));
+    assert.ok(listed.indexOf('b.bin') < listed.indexOf('a.txt'), 'failures first');
+    assert.ok(listed.includes('too big'), 'with their reason');
+    assert.ok(dom.uploadForm.classList.contains('hidden'));
+  });
+
+  it('keeps separate links when the option is off', async () => {
+    const dom = makeDom();
+    const ctx = loadApp(dom);
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.txt', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+    assert.ok(ctx.instances.every((xhr) => xhr.method === 'PUT' && !xhr.url.includes('collection=')));
+    assert.equal((dom.resultDiv.innerHTML.match(/class="file-card"/g) || []).length, 2);
+  });
+
+  it('stops, with the reason, when the collection cannot be made', async () => {
+    const dom = makeDom();
+    const ctx = loadApp(dom, {
+      responses: [{ status: 401, json: { success: false, error: { message: 'This server requires an upload token.' } } }],
+    });
+    dom.oneLink.checked = true;
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.txt', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+    assert.equal(ctx.instances.length, 1, 'no file is sent');
+    assert.ok(dom.resultDiv.innerHTML.includes('This server requires an upload token.'));
+    assert.ok(!dom.uploadForm.classList.contains('hidden'));
+  });
+
+  it('keeps the form when every file of the collection fails', async () => {
+    const dom = makeDom();
+    loadApp(dom, {
+      responses: [
+        { status: 201, json: COLLECTION_JSON },
+        { status: 413, json: { success: false, error: { message: 'too big' } } },
+        { status: 413, json: { success: false, error: { message: 'also too big' } } },
+      ],
+    });
+    dom.oneLink.checked = true;
+    pick(dom, [{ name: 'a.bin', size: 10 }, { name: 'b.bin', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+    const html = dom.resultDiv.innerHTML;
+    assert.ok(html.includes('too big') && html.includes('also too big'));
+    assert.ok(!html.includes('<h3>Uploaded</h3>'));
+    assert.ok(!dom.uploadForm.classList.contains('hidden'));
+  });
+
+  it('waits out Retry-After on a 429, says so, and sends the file again', async () => {
+    const dom = makeDom();
+    const delays = [];
+    const shown = [];
+    const ctx = loadApp(dom, {
+      manual: true,
+      setTimeout: (fn, ms) => {
+        delays.push(ms);
+        shown.push(dom.resultDiv.innerHTML);
+        fn();
+      },
+    });
+    pick(dom, [{ name: 'a.txt', size: 10 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    ctx.instances[0].respond({ status: 429, headers: { 'Retry-After': '3' }, json: { success: false } });
+    await new Promise((r) => queueMicrotask(r));
+    await new Promise((r) => queueMicrotask(r));
+    assert.equal(ctx.instances.length, 2, 'the same file goes again');
+    assert.equal(ctx.instances[1].url, ctx.instances[0].url);
+    assert.ok(delays.includes(3000), `waited ${delays}`);
+    assert.ok(shown.some((html) => html.includes('Waiting for the server…') && html.includes('in 3 s')), shown.join('\n'));
+    ctx.instances[1].respond({ status: 201, json: SUCCESS_JSON });
+    await new Promise((r) => queueMicrotask(r));
+    await new Promise((r) => queueMicrotask(r));
+    assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));
+  });
+
+  it('gives up on a file after ten refusals', async () => {
+    const dom = makeDom();
+    const refused = { status: 429, headers: { 'Retry-After': '1' }, json: { success: false } };
+    const ctx = loadApp(dom, { responses: Array(10).fill(refused) });
+    pick(dom, [{ name: 'a.txt', size: 10 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+    assert.equal(ctx.instances.length, 10);
+    assert.ok(dom.resultDiv.innerHTML.includes('Too many requests. Try again shortly.'));
+  });
+});
+
 describe('upload.html template', () => {
+  it('offers one link for all files, on by default and hidden until a batch is picked', () => {
+    const html = readFileSync(new URL('../../templates/upload.html', import.meta.url), 'utf8');
+    assert.ok(html.includes('<label class="check-row" id="one-link-option" hidden>'));
+    assert.ok(html.includes('<input type="checkbox" id="one-link" checked>'));
+  });
+
   it('file input does not have required attribute', () => {
     const html = readFileSync(new URL('../../templates/upload.html', import.meta.url), 'utf8');
     // The file input should not be required so drag-and-drop works

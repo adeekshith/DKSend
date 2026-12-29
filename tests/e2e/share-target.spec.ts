@@ -73,6 +73,17 @@ async function rawBodies(page: Page) {
   return bodies.sort();
 }
 
+// The bodies of the files in the result's collection, through its page link
+async function collectionBodies(page: Page) {
+  const pageUrl = await page.locator('[data-result] .link-row input').first().inputValue();
+  const collection = await (await page.request.get(pageUrl, { headers: { Accept: 'application/json' } })).json();
+  const bodies = [];
+  for (const file of collection.files) {
+    bodies.push(await (await page.request.get(file.raw_download_url)).text());
+  }
+  return bodies.sort();
+}
+
 test.describe('the installed app', () => {
   test('the worker registers at the root and controls the page', async ({ page }) => {
     await openWithWorker(page);
@@ -127,13 +138,16 @@ test.describe('a share from the Share menu', () => {
     // Nothing goes up until the sender presses Upload
     await expect(page.locator('[data-result]')).toBeHidden();
 
+    await expect(page.locator('#one-link-option')).toBeVisible();
+    await expect(page.locator('#one-link')).toBeChecked();
+
     await page.locator('#expiry').selectOption({ index: 1 });
     await page.click('button[type="submit"]');
     await expect(page.locator('[data-result] h3')).toHaveText('Uploaded');
-    await expect(page.locator('[data-result] .file-card')).toHaveCount(2);
-    await expect(page.locator('[data-result]')).toContainText('IMG_0001.jpg');
-    await expect(page.locator('[data-result]')).toContainText('IMG_0002.jpg');
-    expect(await rawBodies(page)).toEqual(['first shared photo', 'second shared photo']);
+    // Two shared photos are one collection, under one link
+    await expect(page.locator('[data-result] .file-card')).toHaveCount(1);
+    await expect(page.locator('[data-result] .file-results li')).toHaveText([/^IMG_0001\.jpg /, /^IMG_0002\.jpg /]);
+    expect(await collectionBodies(page)).toEqual(['first shared photo', 'second shared photo']);
   });
 
   test('a shared link and its text land in Text mode', async ({ page }) => {
