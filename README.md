@@ -3,6 +3,7 @@
 DKSend is a small, self-hostable temporary file sharing server with a clean CLI + web UX. Upload a file, get a short link, and it expires on its own.
 
 - Upload via `curl` or the web UI (drag & drop, paste a screenshot, multiple files, live progress bar)
+- Installs as an app that appears in the phone's Share menu
 - Short share codes, QR codes, SHA-256 integrity hashes, per-upload delete links
 - Optional upload token, total storage cap, per-IP rate limits, access log, admin page
 - Single static binary, SQLite storage, ~4 MB non-root Docker image, no external services
@@ -148,6 +149,17 @@ The web UI follows this configuration: the client-side size check uses `MAX_FILE
 - Uploads show a live progress bar with transferred/total bytes.
 - Select or drop multiple files: they upload one after another, each getting its own result card with links and QR code. The filename override applies only when a single file is selected.
 - Paste a file or screenshot (Ctrl/Cmd+V) anywhere on the upload page to select it; pasted files get a generated name like `pasted-2026-06-10-181203.png`. Pasting text into the token or filename fields works as usual.
+
+## Install and Share-to
+
+The web UI installs as an app: Chrome and Edge offer Install in the address bar or menu, and Android's Chrome offers Add to Home screen. The installed app appears in the system Share menu, so a photo goes from the gallery in two taps: Share, then the app. It opens with the shared files selected, or with shared text and links in Text mode; pick the expiry, enter the token if the server needs one, and press Upload. Nothing uploads on its own.
+
+- The share is held in the browser's own storage (by a service worker at `/sw.js`) until the page picks it up, then deleted. A share bigger than the storage the browser grants the site, which can happen with a long video on a nearly full phone, opens the app with a message instead; choose the file in the page.
+- The manifest is `/manifest.webmanifest`, named after `BRAND_TITLE`. The service worker handles only the share: every other request goes to the server as before, so nothing works offline.
+- Service workers need HTTPS (or `localhost`): over plain HTTP on a LAN address the app can still be bookmarked to the home screen but doesn't appear in the Share menu.
+- iOS and iPadOS don't support share targets for web apps: Add to Home Screen in Safari works, with its own icon, but the app won't appear in the iOS Share sheet. Firefox doesn't support them either.
+- If a share reaches the server with no service worker to take it (the app's site data was cleared, say), `POST /share` redirects to the upload page, which says to share again. Nothing is stored.
+- Behind a reverse proxy's basic auth on `/` (Caddy's `basic_auth`, for one), the installed app asks for the password when it opens, and again after a share if the browser has forgotten it, since both land on `/`. The page fetches the manifest with credentials, so gating it too is fine.
 
 ## Access log
 

@@ -13,6 +13,13 @@
         near-black, which is very visible on a dark phone. -#}
     <meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)">
     <meta name="theme-color" content="#10100f" media="(prefers-color-scheme: dark)">
+    {#- Browsers fetch a manifest without credentials unless told otherwise,
+        which fails behind a proxy's basic auth. -#}
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+    {#- Safari's Add to Home Screen icon. iOS rounds the corners itself and
+        turns transparent ones black, so it fills the square. iOS has no
+        share target. -#}
+    <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v={{ chrome.asset_v }}">
     <link rel="stylesheet" href="/static/app.css?v={{ chrome.asset_v }}">
     {%- block head %}{% endblock %}
   </head>
