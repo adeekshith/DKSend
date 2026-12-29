@@ -748,31 +748,34 @@ fn the_wait_is_the_time_until_the_bucket_refills_one_request() {
 async fn retry_after_says_when_a_request_will_be_allowed() {
     let tmp = tempfile::tempdir().unwrap();
     let mut state = test_state(tmp.path()).await;
-    state.upload_limiter = RateLimiter::new(20); // the default
-    state.lookup_limiter = RateLimiter::new(120);
+    state.upload_limiter = emptied(20); // the default
+    state.lookup_limiter = emptied(120);
     let app = test_app(state);
 
-    let refused = until_limited(&app, || put("/?name=a.txt", "hello")).await;
-    refused.assert_json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
-    assert_eq!(refused.header(header::RETRY_AFTER), Some("3"), "20 a minute is one every 3 seconds");
-    let refused = send(&app, request(Method::POST, "/collections", &[], "")).await;
-    refused.assert_json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
-    assert_eq!(refused.header(header::RETRY_AFTER), Some("3"), "creating counts as an upload");
-
-    let refused = until_limited(&app, || get("/nope42", CURL)).await;
+    for refused in [put("/?name=a.txt", "hello"), request(Method::POST, "/collections", &[], "")] {
+        let refused = send(&app, from_client(refused)).await;
+        refused.assert_json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
+        assert_eq!(refused.header(header::RETRY_AFTER), Some("3"), "20 a minute is one every 3 seconds");
+    }
+    let refused = send(&app, from_client(get("/nope42", CURL))).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused.header(header::RETRY_AFTER), Some("1"), "half a second rounds up to one");
 }
 
-// Sends requests until one is refused, so a slow machine refilling the
-// bucket meanwhile cannot make the test flaky
-async fn until_limited(app: &Router, request: impl Fn() -> Request<Body>) -> Reply {
-    for _ in 0..1_000 {
-        let reply = send(app, request()).await;
-        if reply.status == StatusCode::TOO_MANY_REQUESTS {
-            return reply;
-        }
-    }
-    panic!("never rate limited");
+const CLIENT: &str = "1.2.3.4";
+
+// A limiter with CLIENT's bucket already empty. Emptied in a tight loop, not
+// by requests, so a loaded machine refills nothing meanwhile and the reply's
+// wait is a whole refill.
+fn emptied(per_min: u32) -> Option<RateLimiter> {
+    let limiter = RateLimiter::new(per_min).unwrap();
+    while limiter.acquire(CLIENT).is_ok() {}
+    Some(limiter)
+}
+
+fn from_client(mut request: Request<Body>) -> Request<Body> {
+    request.extensions_mut().insert(ConnectInfo(SocketAddr::new(CLIENT.parse().unwrap(), 4000)));
+    request
 }
 
 // ── Admin ───────────────────────────────────────────────────────────────────
