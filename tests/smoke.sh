@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke-tests a built image: health, a token-protected upload and its raw
-# download, page, JSON info and delete, a collection and its zip, and that it
-# runs as non-root. Needs docker, curl, jq, sha256sum and python3.
+# download, page, JSON info and delete, a collection, its resumable zip and
+# deleting one of its files, and that it runs as non-root. Needs docker, curl, jq, sha256sum and python3.
 #
 #   docker build -t dksend:smoke . && tests/smoke.sh dksend:smoke
 set -euo pipefail
@@ -97,16 +97,36 @@ collection=$(jq -r .code "$work/collection.json")
 head -c 4096 /dev/urandom >"$work/second.bin"
 for file in payload second.bin; do
   curl -fs -H "X-Upload-Token: $token" -H "X-Collection-Token: $(jq -r .delete_token "$work/collection.json")" \
-    --upload-file "$work/$file" "$base/?name=$file&collection=$collection" >/dev/null || fail "upload $file into the collection"
+    --upload-file "$work/$file" "$base/?name=$file&collection=$collection" >"$work/$file.json" ||
+    fail "upload $file into the collection"
 done
-curl -fsL -H 'Accept: text/html' "$(jq -r .page_url "$work/collection.json")" >"$work/collection.html" ||
-  fail "collection page"
+collection_url=$(jq -r .page_url "$work/collection.json")
+zip_url=$(jq -r .zip_url "$work/collection.json")
+curl -fsL -H 'Accept: text/html' "$collection_url" >"$work/collection.html" || fail "collection page"
 grep -q 'second.bin' "$work/collection.html" || fail "the collection page does not list its files"
-curl -fs "$(jq -r .zip_url "$work/collection.json")" >"$work/collection.zip" || fail "collection zip"
+curl -fs -D "$work/zip.headers" "$zip_url" >"$work/collection.zip" || fail "collection zip"
 python3 -I -m zipfile -e "$work/collection.zip" "$work/unzipped" || fail "the zip does not open"
 for file in payload second.bin; do
   cmp -s "$work/$file" "$work/unzipped/$file" || fail "$file in the zip differs"
 done
+ok "collection $collection: page, zip holds both files byte for byte"
+
+etag=$(tr -d '\r' <"$work/zip.headers" | awk 'tolower($1) == "etag:" { print $2 }')
+head -c 100000 "$work/collection.zip" >"$work/resumed.zip"
+# curl -C - fails unless the reply is 206 from where the file stops
+curl -fs -C - -H "If-Range: $etag" -o "$work/resumed.zip" "$zip_url" || fail "Download all does not resume"
+cmp -s "$work/collection.zip" "$work/resumed.zip" || fail "the resumed zip differs"
+[[ $(status_of -r 100000- -H 'If-Range: "stale"' "$zip_url") == 200 ]] || fail "a stale If-Range did not get the whole zip"
+ok "Download all resumes from byte 100000, and restarts when the zip changed"
+
+curl -fs -X DELETE "$(jq -r .delete_url "$work/second.bin.json")" >/dev/null || fail "delete one file of the collection"
+jq -e '[.files[].filename] == ["payload"]' <(curl -fs -H 'Accept: application/json' "$collection_url") >/dev/null ||
+  fail "the collection still lists the deleted file"
+curl -fs "$zip_url" >"$work/after.zip" || fail "collection zip after deleting a file"
+python3 -I -m zipfile -e "$work/after.zip" "$work/after" || fail "the zip does not open after deleting a file"
+[[ $(ls "$work/after") == payload ]] || fail "the zip still holds the deleted file"
+ok "one file deleted from the collection, the rest still listed and zipped"
+
 curl -fs -X DELETE "$(jq -r .delete_url "$work/collection.json")" >/dev/null || fail "delete the collection"
-[[ $(status_of "$(jq -r .zip_url "$work/collection.json")") == 404 ]] || fail "the zip is still served after delete"
-ok "collection $collection: page, zip holds both files byte for byte, deleted"
+[[ $(status_of "$zip_url") == 404 ]] || fail "the zip is still served after delete"
+ok "collection deleted, then 404"
