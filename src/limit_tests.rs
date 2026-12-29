@@ -120,6 +120,12 @@ fn counted_body() -> (Body, Arc<AtomicU64>) {
     (Body::from_stream(chunks), read)
 }
 
+fn with_1k_size_limit(state: &AppState) -> AppState {
+    let mut small = state.clone();
+    small.config.max_file_size = 1024;
+    small
+}
+
 fn upload_of(uri: &str, body: Body, headers: &[(&str, &str)]) -> Request<Body> {
     let mut request = Request::put(uri).header("content-length", (BODY_CHUNKS * CHUNK as u64).to_string());
     for (name, value) in headers {
@@ -135,22 +141,21 @@ async fn a_refused_upload_is_read_before_the_reply_so_browsers_see_it() {
     let (collection, _) = collect(&test_app(state.clone()), "").await;
     let mut limited = state.clone();
     limited.upload_limiter = RateLimiter::new(1);
-    let limited = test_app(limited);
-    send(&limited, put("/?name=a.txt", "x")).await; // spends the one upload
+    send(&test_app(limited.clone()), put("/?name=a.txt", "x")).await; // spends the one upload
     let mut locked = state.clone();
     locked.config.upload_token = Some("secret".to_string());
-    let mut small = state.clone();
-    small.config.max_file_size = 1024;
     let open = test_app(state.clone());
     let joining = format!("/?name=a.txt&collection={collection}");
 
     let size = BODY_CHUNKS * CHUNK as u64;
     for (app, uri, status, code, read) in [
-        (&limited, "/?name=a.txt", StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", size),
-        (&test_app(locked), "/?name=a.txt", StatusCode::UNAUTHORIZED, "UNAUTHORIZED", size),
-        // Read only up to the size limit, so a huge body can't hold the
+        (&test_app(limited.clone()), "/?name=a.txt", StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", size),
+        (&test_app(locked.clone()), "/?name=a.txt", StatusCode::UNAUTHORIZED, "UNAUTHORIZED", size),
+        // Read only up to the size limit, so no refused body can hold the
         // connection: here the first chunk already passes it
-        (&test_app(small), "/?name=a.txt", StatusCode::PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", CHUNK as u64),
+        (&test_app(with_1k_size_limit(&state)), "/?name=a.txt", StatusCode::PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", CHUNK as u64),
+        (&test_app(with_1k_size_limit(&limited)), "/?name=a.txt", StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", CHUNK as u64),
+        (&test_app(with_1k_size_limit(&locked)), "/?name=a.txt", StatusCode::UNAUTHORIZED, "UNAUTHORIZED", CHUNK as u64),
         (&open, joining.as_str(), StatusCode::FORBIDDEN, "FORBIDDEN", size),
         (&open, "/?name=a.txt&collection=nope42", StatusCode::NOT_FOUND, "NOT_FOUND", size),
         (&open, "/?name=a.txt&expires=soon", StatusCode::BAD_REQUEST, "EXPIRY_INVALID", size),
@@ -165,4 +170,21 @@ async fn a_refused_upload_is_read_before_the_reply_so_browsers_see_it() {
         send(app, waiting).await.assert_json_error(status, code);
         assert_eq!(pulled.load(Ordering::SeqCst), 0, "{status} {uri}, Expect: 100-continue");
     }
+}
+
+#[tokio::test]
+async fn a_refused_upload_that_stops_arriving_is_answered_once_it_goes_quiet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut locked = test_state(tmp.path()).await;
+    locked.config.upload_token = Some("secret".to_string());
+    let app = test_app(locked);
+    let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(&[0; CHUNK])) })
+        .chain(futures_util::stream::pending());
+    tokio::time::pause(); // the idle wait then passes as soon as nothing else can run
+    let started = tokio::time::Instant::now();
+    let reply = tokio::time::timeout(DRAIN_IDLE * 2, send(&app, upload_of("/?name=a.txt", Body::from_stream(stalled), &[])))
+        .await
+        .expect("lets a sender that went quiet go");
+    reply.assert_json_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
+    assert!(started.elapsed() >= DRAIN_IDLE);
 }
