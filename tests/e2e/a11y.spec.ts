@@ -50,6 +50,15 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectAccessible(page);
     });
 
+    // Token colours are ::highlight() styles, which axe cannot see; the
+    // theme-contrast spec measures those.
+    test('a coloured code page', async ({ page }) => {
+      const code = 'fn main() {\n    // greet\n    println!("{}", "hello");\n}\n';
+      await page.goto((await share(page, 'main.rs', code)).download_page_url);
+      await expect.poll(() => page.evaluate(() => CSS.highlights.size)).toBeGreaterThan(0);
+      await expectAccessible(page);
+    });
+
     test('a binary download page', async ({ page }) => {
       await page.goto((await share(page, 'blob.bin', Buffer.from([0, 1, 2, 255]))).download_page_url);
       await expectAccessible(page);
