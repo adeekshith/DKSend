@@ -22,8 +22,8 @@
           </div>
           <div class="actions">
             <a class="btn btn-primary" href="{{ download_url }}">Download</a>
-            {#- No embedded viewer: a frame of this site's own would fall to the
-                frame-ancestors 'none' the page itself may be sent with. -#}
+            {#- No embedded viewer: the PDF is sent with frame-ancestors 'none',
+                so a frame could not show it. -#}
             {%- if let Some(media) = media %}{% if media.kind == Preview::Pdf %}
             <a class="btn btn-secondary" href="{{ media.url }}" target="_blank" rel="noopener">Open in browser</a>
             {%- endif %}{% endif %}
