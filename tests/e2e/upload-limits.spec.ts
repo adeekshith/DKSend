@@ -25,10 +25,14 @@ function bigFiles(count: number, megabytes: number): string[] {
   });
 }
 
-async function pickAndUpload(page: Page, base: string, paths: string[], token: string) {
+async function pickFiles(page: Page, base: string, paths: string[], token: string) {
   await page.goto(`${base}/`);
   await page.locator('#token').fill(token);
   await page.locator('#file').setInputFiles(paths);
+}
+
+async function pickAndUpload(page: Page, base: string, paths: string[], token: string) {
+  await pickFiles(page, base, paths, token);
   await page.click('button[type="submit"]');
 }
 
@@ -36,7 +40,8 @@ test.describe('uploads at the limits', () => {
   let server: Awaited<ReturnType<typeof ownServer>>;
 
   test.beforeEach(async () => {
-    server = await ownServer({ UPLOAD_TOKEN: TOKEN, RATE_LIMIT_UPLOADS_PER_MIN: '60', RATE_LIMIT_LOOKUPS_PER_MIN: '0' });
+    // One upload back every 3 s, more than a slow browser takes between files
+    server = await ownServer({ UPLOAD_TOKEN: TOKEN, RATE_LIMIT_UPLOADS_PER_MIN: '20', RATE_LIMIT_LOOKUPS_PER_MIN: '0' });
   });
 
   test.afterEach(() => {
@@ -44,8 +49,10 @@ test.describe('uploads at the limits', () => {
   });
 
   test('a batch of 8 MB files that meets the limit waits out Retry-After and every file lands', async ({ page }) => {
+    await pickFiles(page, server.base, bigFiles(3, 8), TOKEN);
+    // Emptied last, so loading the page and 24 MB of files can't refill it
     await emptyUploadBucket(page.request, server.base, { 'X-Upload-Token': TOKEN });
-    await pickAndUpload(page, server.base, bigFiles(3, 8), TOKEN);
+    await page.click('button[type="submit"]');
 
     await expect(result(page)).toContainText('It asked for a pause.');
     await expect(result(page).locator('h3')).toHaveText('Uploaded', { timeout: 30_000 });
