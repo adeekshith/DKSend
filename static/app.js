@@ -145,7 +145,9 @@ if (textPreview) {
   copyButton.hidden = false;
   wrapToggle.hidden = false;
   syncExpandToggle();
-  window.addEventListener('resize', syncExpandToggle);
+  // Also re-measures when WebKit applies the stylesheet after this deferred
+  // script has run, which left Show all hidden on a first visit.
+  new ResizeObserver(syncExpandToggle).observe(textPreview);
 }
 
 // Clicking a readonly share link selects the whole value, so keyboard copy
