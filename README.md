@@ -93,7 +93,7 @@ curl -fLOJ "http://localhost:3000/zip/$code"                # all files as <code
 
 - `POST /collections` takes `expires` like an upload and needs `UPLOAD_TOKEN` when the server has one. It replies with `code`, `page_url`, `zip_url`, `expires_at`, `delete_token` and `delete_url`, always as JSON.
 - Each file keeps its own code, page and delete token, and expires with its collection; `?expires=` on a file that joins one is ignored. One rejected file doesn't affect the others.
-- `GET /{code}` with `Accept: application/json` returns the collection and each file's info. `GET /zip/{code}` downloads the zip, counting as one lookup against the rate limit however many files it holds.
+- `GET /{code}` with `Accept: application/json` returns the collection and each file's info. `GET /zip/{code}` downloads the zip.
 - The collection's delete token deletes every file in it, through `delete_url` or `DELETE /{code}` just like a file's. Deleting one file with its own token removes it from the collection. Cleanup removes expired collections, and collections left empty for an hour after they were created.
 
 ## Share text
@@ -154,7 +154,7 @@ All configuration is via environment variables; every one is optional.
 | `DEFAULT_EXPIRY` | `1d` | Lifetime applied when the uploader doesn't pick one. |
 | `MAX_EXPIRY` | `7d` | Longest allowed lifetime. |
 | `RATE_LIMIT_UPLOADS_PER_MIN` | `20` (`0` disables) | Per-IP upload requests per minute. |
-| `RATE_LIMIT_LOOKUPS_PER_MIN` | `60` (`0` disables) | Per-IP download/page requests per minute (slows share-code guessing). |
+| `RATE_LIMIT_LOOKUPS_PER_MIN` | `60` (`0` disables) | Per-IP lookups that find nothing (404 or 410) per minute; slows share-code guessing, while opening, downloading and resuming what exists costs nothing. |
 | `TRUSTED_PROXIES` | unset (no proxy trusted) | Comma-separated IPs/CIDRs of your reverse proxies, e.g. `172.16.0.0/12` in Docker. Only requests from these may name the client IP in `X-Forwarded-For`; see [Limits](#limits). An invalid entry stops startup. |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Storage path for the database and files. Files are located from it at runtime, so the directory can be moved, or the server started from another working directory, without breaking links. |
 | `HOST` / `PORT` | `0.0.0.0` / `3000` | Bind address and listen port. |
@@ -171,7 +171,7 @@ The web UI follows this configuration: the client-side size check uses `MAX_FILE
 
 - Uploads show a live progress bar with transferred/total bytes.
 - Select or drop multiple files: they upload one after another into one collection with one link (see [Collections](#collections)), or, with **One link for all files** unticked, each with its own result card, links and QR code. The filename override applies only when a single file is selected.
-- When the server's rate limit refuses an upload, the page waits as long as its `Retry-After` says, shows "Waiting for the server…", and sends the file again.
+- When the server's rate limit refuses an upload, the page waits as long as its `Retry-After` says, shows "Waiting for the server…", and sends the file again. A dropped connection is tried again after 1, 2 and 4 seconds.
 - Paste a file or screenshot (Ctrl/Cmd+V) anywhere on the upload page to select it; pasted files get a generated name like `pasted-2026-06-10-181203.png`. Pasting text into the token or filename fields works as usual.
 
 ## Install and Share-to
@@ -336,7 +336,8 @@ DATA_DIR=/tmp/dksend-test cd tests/e2e && npx playwright test
 ## Limits
 
 - When `MAX_TOTAL_STORAGE` is set, uploads that would exceed it are rejected with HTTP 507. Usage counts all uploads still on disk, including expired ones awaiting cleanup. Concurrent uploads are checked individually, so the cap can briefly overshoot by up to one `MAX_FILE_SIZE` per in-flight upload.
-- Rate-limited requests get HTTP 429 with a `Retry-After` header: the whole seconds until the client's limit has a request to spare, e.g. 3 at the default 20 uploads a minute. Lookup limits apply to download pages and raw downloads to slow share-code guessing. Creating a collection counts as an upload, and a collection's zip as one lookup.
+- Rate-limited requests get HTTP 429 with a `Retry-After` header: the whole seconds until the client's limit has a request to spare, e.g. 3 at the default 20 uploads a minute. Lookup limits slow share-code guessing, which only ever finds nothing: any request answered 404 or 410 spends from the client's lookup bucket, and while it is empty download pages, raw downloads and zips get 429, so a page with 25 thumbnails or a resumed download costs nothing. Creating a collection counts as an upload.
+- A refused upload's body is read, up to `MAX_FILE_SIZE`, before the reply goes out: Firefox and Safari, still sending, would otherwise see a dropped connection instead of the 429, 401 or 413. curl sends `Expect: 100-continue` and gets the reply before sending anything.
 - Limits, and the access log's `ip=`, are keyed by client IP: by default the address of the connection itself. `X-Forwarded-For` is ignored, since any client can send it. Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's address: for requests from it, DKSend reads `X-Forwarded-For` from the right, skips addresses in `TRUSTED_PROXIES`, and takes the first one that isn't — the address your proxy saw. The proxy must append to the header, not pass the client's copy through (Caddy and Traefik do; nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
 - In Docker, a proxy on the host reaching a published port shows up as the bridge gateway (e.g. `172.17.0.1`), and a proxy container as its address on the shared network; `TRUSTED_PROXIES=172.16.0.0/12` covers Docker's default networks (`docker network inspect` shows yours). Trust only addresses nothing but your proxy connects from: with a proxy on the host, publish the port on localhost only (`-p 127.0.0.1:3000:3000`); with a proxy container, don't publish DKSend's port at all.
 - **Upgrading:** earlier versions trusted `X-Forwarded-For` from anyone, so rotating the header got around the rate limits. Behind a reverse proxy without `TRUSTED_PROXIES`, every request now comes from the proxy: all clients share one rate-limit bucket and the access log shows the proxy's IP. Set `TRUSTED_PROXIES` when you upgrade.

@@ -48,7 +48,7 @@ fn join_request(collection: &str, token: Option<&str>, name: &str, body: &[u8]) 
 }
 
 // Uploads `body` as `name` into the collection and returns the upload reply
-async fn join(app: &Router, collection: &str, token: &str, name: &str, body: &[u8]) -> Value {
+pub(crate) async fn join(app: &Router, collection: &str, token: &str, name: &str, body: &[u8]) -> Value {
     let reply = send(app, join_request(collection, Some(token), name, body)).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{name}: {}", reply.text());
     reply.json()
@@ -504,7 +504,7 @@ async fn download_all_answers_head_with_the_length_and_no_body() {
 }
 
 #[tokio::test]
-async fn download_all_spends_one_lookup_however_many_files() {
+async fn download_all_spends_no_lookup_but_waits_out_misses() {
     let tmp = tempfile::tempdir().unwrap();
     let mut state = test_state(tmp.path()).await;
     let (code, token) = collect(&test_app(state.clone()), "").await;
@@ -514,8 +514,12 @@ async fn download_all_spends_one_lookup_however_many_files() {
     state.lookup_limiter = RateLimiter::new(2);
     let app = test_app(state);
 
-    assert_eq!(unzip(&download_all(&app, &code).await).len(), 5);
-    assert_eq!(unzip(&download_all(&app, &code).await).len(), 5);
+    for _ in 0..3 {
+        assert_eq!(unzip(&download_all(&app, &code).await).len(), 5, "more zips than the bucket holds");
+    }
+    for _ in 0..2 {
+        send(&app, get("/zip/nope42", CURL)).await;
+    }
     let reply = send(&app, get(&format!("/zip/{code}"), CURL)).await;
     reply.assert_not_json_error(StatusCode::TOO_MANY_REQUESTS, Some("text/plain"));
     assert_eq!(reply.header(header::RETRY_AFTER), Some("30"));
