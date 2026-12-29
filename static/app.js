@@ -156,6 +156,9 @@ document.addEventListener('focusin', (event) => {
   const field = event.target;
   if (field?.matches?.('input[readonly]')) {
     field.select?.();
+    // WebKit puts the caret where the focusing click is released, dropping
+    // the selection
+    field.addEventListener('mouseup', (up) => up.preventDefault(), { once: true });
   }
 });
 
