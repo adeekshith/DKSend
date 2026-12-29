@@ -61,12 +61,12 @@
           {#- No whitespace between the spans: inside a <pre> it would become part
               of the text that Copy text reads. -#}
           {%- if let Some(lines) = preview.lines %}
-          <pre id="file-contents" class="text-body" data-digits="{{ preview.gutter_digits }}" tabindex="0">{% for line in lines %}<span class="ln">{{ line }}</span>{% endfor %}</pre>
+          <pre id="file-contents" class="text-body" data-digits="{{ preview.gutter_digits }}" tabindex="0">{% for line in lines %}<span class="ln">{{ line|keep_cr }}</span>{% endfor %}</pre>
           {%- else %}
           {#- The parser drops a newline straight after <pre>, so this one goes
               in place of a blank first line in the text. -#}
           <pre id="file-contents" class="text-body" tabindex="0">
-{{ preview.text }}</pre>
+{{ preview.text|keep_cr }}</pre>
           {%- endif %}
           <button type="button" class="text-expand" data-expand aria-controls="file-contents" aria-expanded="false" hidden>Show all {{ preview.line_label() }}</button>
         </div>

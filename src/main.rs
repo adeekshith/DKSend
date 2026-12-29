@@ -2442,6 +2442,21 @@ impl MediaPreview {
 // under INLINE_TEXT_LIMIT would otherwise render megabytes of per-line spans.
 const MAX_NUMBERED_LINES: usize = 5_000;
 
+mod filters {
+    use askama::filters::{Html, Safe, escape};
+
+    // HTML-escapes the preview text and writes each CR as &#13;. The parser
+    // turns a raw CR LF or lone CR into LF but keeps a CR given as a reference,
+    // so textContent, which Copy reads, keeps the upload's line endings.
+    #[askama::filter_fn]
+    pub fn keep_cr(
+        text: impl std::fmt::Display,
+        _: &dyn askama::Values,
+    ) -> askama::Result<Safe<String>> {
+        Ok(Safe(escape(text, Html)?.to_string().replace('\r', "&#13;")))
+    }
+}
+
 struct TextPreview<'a> {
     text: &'a str,
     line_count: usize,
@@ -3108,11 +3123,12 @@ mod tests {
         text
     }
 
-    // The preview's text as a browser parses it: span tags dropped, entities
-    // decoded, and the one newline the parser drops straight after <pre>.
+    // The preview's text as a browser parses it: a raw CR LF or lone CR read
+    // as LF, span tags dropped, entities decoded, and the one newline the
+    // parser drops straight after <pre>.
     fn preview_text(html: &str) -> String {
-        let markup = preview_markup(html);
-        let markup = markup.strip_prefix('\n').unwrap_or(markup);
+        let markup = preview_markup(html).replace("\r\n", "\n").replace('\r', "\n");
+        let markup = markup.strip_prefix('\n').unwrap_or(&markup);
         decode_entities(&markup.replace(r#"<span class="ln">"#, "").replace("</span>", ""))
     }
 
@@ -3150,6 +3166,9 @@ mod tests {
             "trailing newline\n",
             "\nstarts blank\n\n\n\nafter three blank lines\n",
             "crlf\r\nlines\r\n",
+            "\r\nstarts with a blank crlf line\r\n\r\n",
+            "lone\rcarriage\rreturns\r",
+            "mixed\r\nendings\nin\rone\r\n",
             "\ttab\tseparated\n",
             "café, 東京, 🚀\n",
             &long_line,
@@ -3159,6 +3178,28 @@ mod tests {
             let html = text_page(text);
             assert_eq!(preview_text(&html), text, "round trip of {text:.30?}");
         }
+    }
+
+    #[test]
+    fn carriage_returns_survive_with_the_line_count_unchanged() {
+        let crlf = "one\r\ntwo\r\n\r\nfour\r\n";
+        let html = text_page(crlf);
+        assert!(!preview_markup(&html).contains('\r'), "a raw CR would be read as LF");
+        assert_eq!(preview_text(&html), crlf);
+        assert_eq!(html.matches(r#"<span class="ln">"#).count(), 4);
+        assert!(html.contains(">4 lines<"));
+
+        let lone_cr = "classic\rmac\rtext";
+        let html = text_page(lone_cr);
+        assert_eq!(preview_text(&html), lone_cr);
+        assert!(html.contains(">1 line<"), "only LF starts a line, as before");
+
+        let over_cap = "z\r\n".repeat(MAX_NUMBERED_LINES + 1);
+        let html = text_page(&over_cap);
+        assert!(!html.contains(r#"class="ln""#), "past the cap, one plain block");
+        assert!(!preview_markup(&html).contains('\r'));
+        assert_eq!(preview_text(&html), over_cap);
+        assert!(html.contains(&format!(">{} lines<", MAX_NUMBERED_LINES + 1)));
     }
 
     #[test]
