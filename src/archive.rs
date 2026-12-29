@@ -8,11 +8,15 @@
 use axum::body::Bytes;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use futures_util::{stream, Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io;
+use std::fmt::Write as _;
+use std::io::{self, SeekFrom};
+use std::ops::Range;
 use std::path::PathBuf;
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use unicode_normalization::UnicodeNormalization;
 
 pub(crate) struct Entry {
     pub(crate) name: String,
@@ -25,6 +29,15 @@ pub(crate) struct Entry {
 enum Part {
     Bytes(Vec<u8>),
     File { path: PathBuf, size: u64 },
+}
+
+impl Part {
+    fn len(&self) -> u64 {
+        match self {
+            Part::Bytes(bytes) => bytes.len() as u64,
+            Part::File { size, .. } => *size,
+        }
+    }
 }
 
 pub(crate) struct Archive {
@@ -43,6 +56,7 @@ const MADE_BY: u16 = (3 << 8) | VERSION_ZIP64;
 const UNIX_FILE_MODE: u32 = 0o100644 << 16;
 const UTF8_NAMES: u16 = 1 << 11;
 const ZIP64_EXTRA: u16 = 0x0001;
+const EXTENDED_TIMESTAMP: u16 = 0x5455;
 const CHUNK: u64 = 64 * 1024;
 
 impl Archive {
@@ -69,24 +83,62 @@ impl Archive {
         self.len
     }
 
-    pub(crate) fn into_stream(self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-        stream::iter(self.parts).flat_map(|part| match part {
-            Part::Bytes(bytes) => stream::once(async { Ok(Bytes::from(bytes)) }).left_stream(),
-            Part::File { path, size } => file_chunks(path, size).right_stream(),
+    // A strong validator, for If-Range: a digest of the headers, which name
+    // every entry and give its size, CRC-32 and time
+    pub(crate) fn etag(&self) -> String {
+        let mut hasher = Sha256::new();
+        for part in &self.parts {
+            if let Part::Bytes(bytes) = part {
+                hasher.update(bytes);
+            }
+        }
+        let mut etag = String::from("\"");
+        for byte in hasher.finalize().iter().take(16) {
+            let _ = write!(etag, "{byte:02x}");
+        }
+        etag.push('"');
+        etag
+    }
+
+    // The archive's bytes in `range`, which lies within it: all of them, or
+    // the rest of an interrupted download
+    pub(crate) fn into_stream(self, range: Range<u64>) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+        let mut start = 0;
+        let pieces: Vec<(Part, u64, u64)> = self
+            .parts
+            .into_iter()
+            .filter_map(|part| {
+                let end = start + part.len();
+                let (from, to) = (range.start.max(start), range.end.min(end));
+                let piece = (from < to).then(|| (from - start, to - from));
+                start = end;
+                piece.map(|(skip, take)| (part, skip, take))
+            })
+            .collect();
+        stream::iter(pieces).flat_map(|(part, skip, take)| match part {
+            Part::Bytes(bytes) => {
+                let piece = Bytes::from(bytes).slice(skip as usize..(skip + take) as usize);
+                stream::once(async { Ok(piece) }).left_stream()
+            }
+            Part::File { path, .. } => file_chunks(path, skip, take).right_stream(),
         })
     }
 }
 
-// The file's first `size` bytes, a chunk at a time. A file shorter than its
-// recorded size fails the stream instead of shifting every later offset.
-fn file_chunks(path: PathBuf, size: u64) -> impl Stream<Item = io::Result<Bytes>> + Send {
-    stream::try_unfold((path, None::<File>, size), |(path, file, left)| async move {
+// `take` bytes of the file from `skip` on, a chunk at a time. A file shorter
+// than its recorded size fails the stream instead of shifting every later offset.
+fn file_chunks(path: PathBuf, skip: u64, take: u64) -> impl Stream<Item = io::Result<Bytes>> + Send {
+    stream::try_unfold((path, None::<File>, take), move |(path, file, left)| async move {
         if left == 0 {
             return Ok(None);
         }
         let mut file = match file {
             Some(file) => file,
-            None => File::open(&path).await?,
+            None => {
+                let mut file = File::open(&path).await?;
+                file.seek(SeekFrom::Start(skip)).await?;
+                file
+            }
         };
         let mut chunk = vec![0; left.min(CHUNK) as usize];
         let read = file.read(&mut chunk).await?;
@@ -98,29 +150,52 @@ fn file_chunks(path: PathBuf, size: u64) -> impl Stream<Item = io::Result<Bytes>
     })
 }
 
-// Names as they unpack. Path separators become "_" so no entry lands outside
-// the folder it is unpacked into; ":" goes too, as on Windows it names a drive
-// or an NTFS stream. A name already taken, ignoring case as Windows and macOS
-// do, gets " (2)", " (3)", … before its extension.
+// Names as they unpack, on any system (see safe_name). A name already taken,
+// compared in NFC and ignoring case as macOS and Windows do, gets " (2)",
+// " (3)", … before its extension.
 pub(crate) fn entry_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut taken = HashSet::new();
     names
         .into_iter()
         .map(|name| {
-            let flat: String = name
-                .chars()
-                .map(|ch| if matches!(ch, '/' | '\\' | ':') { '_' } else { ch })
-                .collect();
-            let flat = if flat.trim_matches('.').is_empty() { "file".to_string() } else { flat };
-            let mut candidate = flat.clone();
+            let safe = safe_name(name);
+            let mut candidate = safe.clone();
             let mut copy = 1;
             while !taken.insert(candidate.to_lowercase()) {
                 copy += 1;
-                candidate = numbered(&flat, copy);
+                candidate = numbered(&safe, copy);
             }
             candidate
         })
         .collect()
+}
+
+// The name in NFC, so a name typed on macOS and one typed elsewhere compare
+// equal. Path separators become "_" so no entry lands outside the folder it
+// is unpacked into, and so do the other characters Windows refuses, ":" among
+// them since it names a drive or an NTFS stream there. Windows also drops
+// trailing dots and spaces, and saves no file under a device name such as CON
+// or COM1, so those are trimmed and prefixed.
+fn safe_name(name: &str) -> String {
+    let flat: String = name
+        .nfc()
+        .map(|ch| if matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') { '_' } else { ch })
+        .collect();
+    match flat.trim_end_matches(['.', ' ']) {
+        "" => "file".to_string(),
+        name if is_device_name(name) => format!("_{name}"),
+        name => name.to_string(),
+    }
+}
+
+// Windows reserves these with any extension: "con.txt" is the console too
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered_port = ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port)
+            .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    });
+    numbered_port || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
 }
 
 fn numbered(name: &str, copy: usize) -> String {
@@ -140,6 +215,7 @@ fn local_header(entry: &Entry) -> Vec<u8> {
         put64(&mut extra, entry.size);
         put64(&mut extra, entry.size);
     }
+    extra.extend(extended_timestamp(entry));
     let (date, time) = dos_datetime(entry.modified);
     let mut header = Vec::with_capacity(30 + entry.name.len() + extra.len());
     put32(&mut header, 0x0403_4b50);
@@ -172,6 +248,7 @@ fn central_header(entry: &Entry, offset: u64) -> Vec<u8> {
             put64(&mut extra, *value);
         }
     }
+    extra.extend(extended_timestamp(entry));
     let (date, time) = dos_datetime(entry.modified);
     let mut header = Vec::with_capacity(46 + entry.name.len() + extra.len());
     put32(&mut header, 0x0201_4b50);
@@ -232,6 +309,17 @@ fn end_records(count: u64, central_offset: u64, central_len: u64) -> Vec<u8> {
 
 fn field32(value: u64) -> u32 {
     value.min(ZIP64_THRESHOLD) as u32
+}
+
+// The modification time as Unix time, which unzippers show in the reader's
+// time zone. The DOS time beside it has no zone, so it can only say UTC.
+fn extended_timestamp(entry: &Entry) -> Vec<u8> {
+    let mut extra = Vec::with_capacity(9);
+    put16(&mut extra, EXTENDED_TIMESTAMP);
+    put16(&mut extra, 5);
+    extra.push(1); // flags: the modification time follows
+    put32(&mut extra, entry.modified.timestamp().clamp(0, u32::MAX.into()) as u32);
+    extra
 }
 
 // MS-DOS date and time, which count from 1980 and in two-second steps
@@ -383,10 +471,10 @@ mod tests {
 
         let Part::Bytes(small_local) = &archive.parts[2] else { panic!() };
         assert_eq!(le32(small_local, 18), 3);
-        assert_eq!(small_local.len(), 30 + "small".len(), "no extra field");
+        assert_eq!(small_local.len(), 30 + "small".len() + 9, "only the timestamp field");
 
         let Part::Bytes(central) = &archive.parts[4] else { panic!() };
-        let small = 46 + "big".len() + 4 + 16;
+        let small = 46 + "big".len() + 4 + 16 + 9;
         assert_eq!(le32(central, small + 20), 3, "small: size");
         assert_eq!(le32(central, small + 42), u32::MAX, "small: offset past 4 GiB");
         assert_eq!(&central[small + 46 + 5..small + 46 + 5 + 4], [0x01, 0x00, 8, 0], "offset only");
@@ -408,7 +496,7 @@ mod tests {
         let end = central.len() - 22;
         assert_eq!(le32(central, end), 0x0605_4b50, "ends with the classic record");
         assert!(!central.windows(4).any(|window| window == 0x0606_4b50u32.to_le_bytes()));
-        assert_eq!(central.len(), 46 + "a.txt".len() + 22);
+        assert_eq!(central.len(), 46 + "a.txt".len() + 9 + 22);
     }
 
     #[test]
@@ -441,6 +529,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn names_unpack_on_windows_and_compare_in_nfc() {
+        let cafe_composed = "caf\u{e9}.txt";
+        let cafe_decomposed = "cafe\u{301}.txt";
+        let names = entry_names([
+            cafe_composed, cafe_decomposed, r#"a<b>c:"d|e?f*.txt"#, "notes.txt. . ", "trailing ", "CON", "con.txt",
+            "Com1.log", "lpt9", "COM\u{b9}", "NUL .txt", "CONSOLE.txt", "COM10", "aux", "AUX",
+        ]);
+        assert_eq!(
+            names,
+            [
+                cafe_composed, "caf\u{e9} (2).txt", "a_b_c__d_e_f_.txt", "notes.txt", "trailing", "_CON", "_con.txt",
+                "_Com1.log", "_lpt9", "_COM\u{b9}", "_NUL .txt", "CONSOLE.txt", "COM10", "_aux", "_AUX (2)",
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_carry_their_time_as_utc_unix_time() {
+        let modified = Utc.with_ymd_and_hms(2026, 12, 29, 5, 2, 31).unwrap();
+        let mut zip = ::zip::ZipArchive::new(Virtual::new(Archive::new(vec![entry("a.txt", 3)]))).unwrap();
+        let file = zip.by_index_raw(0).unwrap();
+        let stamps: Vec<Option<u32>> = file
+            .extra_data_fields()
+            .filter_map(|field| match field {
+                ::zip::extra_fields::ExtraField::ExtendedTimestamp(stamp) => Some(stamp.mod_time()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stamps, [Some(modified.timestamp() as u32)]);
+    }
+
+    #[test]
+    fn the_etag_follows_the_entries() {
+        let etag = |entries: Vec<Entry>| Archive::new(entries).etag();
+        let same = etag(vec![entry("a.txt", 3), entry("b.txt", 4)]);
+        assert_eq!(same, etag(vec![entry("a.txt", 3), entry("b.txt", 4)]));
+        assert!(same.starts_with('"') && same.ends_with('"') && same.len() == 34, "{same}");
+        for changed in [
+            vec![entry("a.txt", 3)],
+            vec![entry("a.txt", 3), entry("c.txt", 4)],
+            vec![entry("a.txt", 3), entry("b.txt", 5)],
+            vec![entry("a.txt", 3), Entry { crc32: 1, ..entry("b.txt", 4) }],
+        ] {
+            assert_ne!(etag(changed), same);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_range_streams_just_its_bytes_from_any_offset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        for (name, size) in [("one.bin", 5), ("two.bin", 200_000), ("three.bin", 1)] {
+            let body: Vec<u8> = (0..size).map(|index| (index * 31 % 251) as u8).collect();
+            let path = tmp.path().join(name);
+            std::fs::write(&path, &body).unwrap();
+            entries.push(Entry { name: name.to_string(), path, size: size as u64, crc32: crc32fast::hash(&body), modified: Utc::now() });
+        }
+        let build = || Archive::new(entries.iter().map(|entry| Entry { name: entry.name.clone(), path: entry.path.clone(), ..*entry }).collect());
+        let len = build().len();
+        let whole: Vec<u8> = build().into_stream(0..len).map(Result::unwrap).collect::<Vec<_>>().await.concat();
+        assert_eq!(whole.len() as u64, len);
+        // Inside a header, across a header into a file, inside a file, into the
+        // central directory, and the last byte alone
+        for range in [3..20, 40..100, 1_000..150_000, 150_000..len, len - 1..len] {
+            let piece: Vec<u8> =
+                build().into_stream(range.clone()).map(Result::unwrap).collect::<Vec<_>>().await.concat();
+            assert_eq!(piece, whole[range.start as usize..range.end as usize], "{range:?}");
+        }
+    }
+
     #[tokio::test]
     async fn the_stream_carries_each_file_between_its_headers() {
         let tmp = tempfile::tempdir().unwrap();
@@ -458,7 +617,7 @@ mod tests {
         }
         let archive = Archive::new(entries);
         let len = archive.len();
-        let chunks: Vec<Bytes> = archive.into_stream().map(Result::unwrap).collect().await;
+        let chunks: Vec<Bytes> = archive.into_stream(0..len).map(Result::unwrap).collect().await;
         assert!(chunks.iter().all(|chunk| chunk.len() as u64 <= CHUNK), "no more than a chunk at a time");
         let bytes: Vec<u8> = chunks.concat();
         assert_eq!(bytes.len() as u64, len);
@@ -478,7 +637,8 @@ mod tests {
         let path = tmp.path().join("short");
         std::fs::write(&path, b"abc").unwrap();
         let archive = Archive::new(vec![Entry { path, ..entry("short", 10) }]);
-        let results: Vec<io::Result<Bytes>> = archive.into_stream().collect().await;
+        let len = archive.len();
+        let results: Vec<io::Result<Bytes>> = archive.into_stream(0..len).collect().await;
         assert!(results.iter().any(|result| result.is_err()));
     }
 }

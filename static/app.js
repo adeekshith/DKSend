@@ -433,7 +433,8 @@ if (uploadForm) {
   // XHR instead of fetch: only XMLHttpRequest exposes upload progress events.
   // fetch() upload progress (duplex streaming request bodies) is still
   // Chromium-only and HTTPS-only as of 2026, so XHR stays. Resolves with the
-  // reply's JSON as { data }, or on a 429 with { retryAfter } in milliseconds.
+  // reply's JSON as { data }, on a 429 with { retryAfter } in milliseconds,
+  // and with { dropped } when the connection fails.
   const sendOnce = (method, url, { body = null, headers = {}, onProgress } = {}) =>
     new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -468,24 +469,33 @@ if (uploadForm) {
           reject(new Error(data.error?.message || 'Upload failed'));
         }
       };
-      xhr.onerror = () => reject(new Error('Network error during upload'));
+      xhr.onerror = () => resolve({ dropped: true });
       xhr.send(body);
     });
 
   // A rate-limited request waits out the server's Retry-After and goes again,
-  // so a big batch slows to the server's pace instead of losing its last files
-  const MAX_ATTEMPTS = 10;
+  // so a big batch slows to the server's pace instead of losing its last
+  // files. A dropped connection goes again after 1, 2, then 4 seconds.
+  const RETRIES = { refused: 9, dropped: 3 };
+  const GIVE_UP = {
+    refused: 'Too many requests. Try again shortly.',
+    dropped: 'Network error during upload',
+  };
   const request = async (method, url, options) => {
-    for (let attempt = 1; ; attempt += 1) {
-      const { data, retryAfter } = await sendOnce(method, url, options);
+    const failures = { refused: 0, dropped: 0 };
+    for (;;) {
+      const { data, retryAfter, dropped } = await sendOnce(method, url, options);
       if (data) {
         return data;
       }
-      if (attempt === MAX_ATTEMPTS) {
-        throw new Error('Too many requests. Try again shortly.');
+      const reason = dropped ? 'dropped' : 'refused';
+      failures[reason] += 1;
+      if (failures[reason] > RETRIES[reason]) {
+        throw new Error(GIVE_UP[reason]);
       }
-      options.onWait?.(retryAfter);
-      await sleep(retryAfter);
+      const wait = dropped ? 1000 * 2 ** (failures.dropped - 1) : retryAfter;
+      options.onWait?.(wait, reason);
+      await sleep(wait);
     }
   };
 
@@ -526,10 +536,11 @@ if (uploadForm) {
     `;
   };
 
-  const renderWaitingHtml = (label, ms) => `
+  const WAIT_REASONS = { refused: 'It asked for a pause.', dropped: 'The connection dropped.' };
+  const renderWaitingHtml = (label, ms, reason) => `
       <div class="upload-progress" role="status" aria-live="polite">
         <p>Waiting for the server…</p>
-        <span class="progress-text">It asked for a pause. Retrying ${escapeHtml(label)} in ${Math.round(ms / 1000)} s.</span>
+        <span class="progress-text">${WAIT_REASONS[reason]} Retrying ${escapeHtml(label)} in ${Math.round(ms / 1000)} s.</span>
       </div>
     `;
 
@@ -537,10 +548,10 @@ if (uploadForm) {
     // The server-side expiry clamp is an adjustment, not a failure.
     const warning = data.warning ? `<p class="notice-warn">${escapeHtml(data.warning)}</p>` : '';
     const hashRow = data.sha256
-      ? `<div class="link-row hash-row"><span class="row-label">SHA-256</span><input type="text" readonly value="${escapeHtml(data.sha256)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.sha256)}">Copy</button></div>`
+      ? `<div class="link-row hash-row"><span class="row-label">SHA-256</span><input type="text" readonly aria-label="SHA-256" value="${escapeHtml(data.sha256)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.sha256)}">Copy</button></div>`
       : '';
     const deleteRow = data.delete_url
-      ? `<div class="link-row"><span class="row-label">Delete</span><input type="text" readonly value="${escapeHtml(data.delete_url)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.delete_url)}">Copy</button></div>`
+      ? `<div class="link-row"><span class="row-label">Delete</span><input type="text" readonly aria-label="Delete link" value="${escapeHtml(data.delete_url)}"><button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.delete_url)}">Copy</button></div>`
       : '';
     return `
       <div class="file-card">
@@ -553,12 +564,12 @@ if (uploadForm) {
         <div class="link-list">
           <div class="link-row">
             <span class="row-label">Page</span>
-            <input type="text" readonly value="${escapeHtml(data.download_page_url)}">
+            <input type="text" readonly aria-label="Page link" value="${escapeHtml(data.download_page_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.download_page_url)}">Copy</button>
           </div>
           <div class="link-row">
             <span class="row-label">Raw</span>
-            <input type="text" readonly value="${escapeHtml(data.raw_download_url)}">
+            <input type="text" readonly aria-label="Raw link" value="${escapeHtml(data.raw_download_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(data.raw_download_url)}">Copy</button>
           </div>
           ${hashRow}
@@ -580,7 +591,7 @@ if (uploadForm) {
   const renderFileResult = ({ name, data, error }) =>
     error
       ? `<li><strong>${escapeHtml(name)}</strong> <span class="notice-danger">${escapeHtml(error)}</span></li>`
-      : `<li><a href="${escapeHtml(data.download_page_url)}" target="_blank" rel="noopener">${escapeHtml(data.filename)}</a> <span class="file-size">${humanSize(data.size_bytes)}</span></li>`;
+      : `<li><a href="${escapeHtml(data.download_page_url)}" target="_blank" rel="noopener">${escapeHtml(data.filename)}</a> <span class="file-size">${humanSize(data.size_bytes)}</span> <a class="file-delete" href="${escapeHtml(data.delete_url)}" target="_blank" rel="noopener" aria-label="Delete ${escapeHtml(data.filename)}">Delete</a></li>`;
 
   // One card for the batch: the collection's link, its QR and Delete all, and
   // folded under them each file's result, failures first
@@ -601,12 +612,12 @@ if (uploadForm) {
         <div class="link-list">
           <div class="link-row">
             <span class="row-label">Page</span>
-            <input type="text" readonly value="${escapeHtml(collection.page_url)}">
+            <input type="text" readonly aria-label="Page link" value="${escapeHtml(collection.page_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.page_url)}">Copy</button>
           </div>
           <div class="link-row">
             <span class="row-label">Delete all</span>
-            <input type="text" readonly value="${escapeHtml(collection.delete_url)}">
+            <input type="text" readonly aria-label="Delete all link" value="${escapeHtml(collection.delete_url)}">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.delete_url)}">Copy</button>
           </div>
         </div>
@@ -659,9 +670,9 @@ if (uploadForm) {
           lastPct = pct;
           show(renderProgressHtml(label, loaded, total));
         },
-        onWait: (ms) => {
+        onWait: (ms, reason) => {
           lastPct = -1;
-          show(renderWaitingHtml(label, ms));
+          show(renderWaitingHtml(label, ms, reason));
         },
       });
       return { name, data };
@@ -691,7 +702,7 @@ if (uploadForm) {
     try {
       collection = await createCollection({
         ...options,
-        onWait: (ms) => showResult(renderWaitingHtml('the link', ms)),
+        onWait: (ms, reason) => showResult(renderWaitingHtml('the link', ms, reason)),
       });
     } catch (err) {
       showResult(renderErrorCard('One link for all files', err.message));

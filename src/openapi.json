@@ -246,17 +246,35 @@
         "tags": ["collections"],
         "operationId": "downloadCollection",
         "summary": "Download a collection as one zip",
-        "description": "Every file in the collection, uncompressed (stored) in a zip built as it is sent, with ZIP64 records once it passes 4 GiB. Entries are named after their files, with `/`, `\\` and `:` replaced by `_`, and a repeated name, ignoring case, numbered: `a.jpg`, `a (2).jpg`. The whole archive counts as one lookup for `RATE_LIMIT_LOOKUPS_PER_MIN`. It cannot be resumed: send no `Range`. HEAD answers with the same headers and no body.",
-        "parameters": [{ "$ref": "#/components/parameters/Code" }],
+        "description": "Every file in the collection, uncompressed (stored) in a zip built as it is sent, with ZIP64 records once it passes 4 GiB. Entries are named after their files so they unpack on any system: in Unicode NFC, with `/ \\ : < > \" | ? *` replaced by `_`, trailing dots and spaces trimmed, Windows device names such as `CON` or `COM1` prefixed with `_`, and a repeated name, ignoring case, numbered: `a.jpg`, `a (2).jpg`. Each entry carries its upload time in UTC (an extended timestamp), so unzippers show it in local time. Like every lookup it is refused while this client IP owes `RATE_LIMIT_LOOKUPS_PER_MIN`, but it spends from it only if it finds nothing. An interrupted download resumes with `Range` (`curl -C -`), against the `ETag` in `If-Range`. HEAD answers with the same headers and no body.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Code" },
+          { "$ref": "#/components/parameters/Range" },
+          { "$ref": "#/components/parameters/IfRange" }
+        ],
         "responses": {
           "200": {
             "description": "The zip, as an attachment named `<code>.zip`.",
             "headers": {
               "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
-              "Content-Length": { "$ref": "#/components/headers/ContentLength" }
+              "Content-Length": { "$ref": "#/components/headers/ContentLength" },
+              "ETag": { "$ref": "#/components/headers/ZipETag" },
+              "Accept-Ranges": { "$ref": "#/components/headers/AcceptRanges" }
             },
             "content": { "application/zip": {} }
           },
+          "206": {
+            "description": "The requested range of the zip.",
+            "headers": {
+              "Content-Range": { "$ref": "#/components/headers/ContentRange" },
+              "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
+              "Content-Length": { "$ref": "#/components/headers/ContentLength" },
+              "ETag": { "$ref": "#/components/headers/ZipETag" },
+              "Accept-Ranges": { "$ref": "#/components/headers/AcceptRanges" }
+            },
+            "content": { "application/zip": {} }
+          },
+          "416": { "$ref": "#/components/responses/RangeNotSatisfiable" },
           "404": { "$ref": "#/components/responses/DownloadError", "description": "`NOT_FOUND`: no collection has this code." },
           "410": { "$ref": "#/components/responses/DownloadError", "description": "`EXPIRED`: the collection has expired." },
           "429": { "$ref": "#/components/responses/DownloadRateLimited" },
@@ -535,7 +553,7 @@
     "requestBodies": {
       "Upload": {
         "required": true,
-        "description": "The file's bytes, unencoded. Any `Content-Type` is accepted and ignored.",
+        "description": "The file's bytes, unencoded. Any `Content-Type` is accepted and ignored. When an upload is refused before it is stored (401, 403, 404, 410, 413, 429 and the like), up to `MAX_FILE_SIZE` of the body is read and dropped first, so a browser still sending sees the reply; with `Expect: 100-continue` the reply comes before any body is sent.",
         "content": { "application/octet-stream": {} }
       }
     },
@@ -599,9 +617,14 @@
         "required": true,
         "schema": { "const": "bytes" }
       },
+      "ZipETag": {
+        "required": true,
+        "description": "Strong ETag of the archive: it changes when a file leaves the collection. Send it as `If-Range` to resume.",
+        "schema": { "type": "string", "pattern": "^\"[0-9a-f]{32}\"$" }
+      },
       "ContentLength": {
         "required": true,
-        "description": "The archive's exact size, known before the first byte is sent.",
+        "description": "The exact size of what is sent, known before the first byte.",
         "schema": { "type": "string", "pattern": "^[0-9]+$" }
       },
       "LastModified": {
@@ -646,7 +669,7 @@
         }
       },
       "PageRateLimited": {
-        "description": "`RATE_LIMITED`: over `RATE_LIMIT_LOOKUPS_PER_MIN` for this client IP, shared with raw downloads.",
+        "description": "`RATE_LIMITED`: this client IP has spent `RATE_LIMIT_LOOKUPS_PER_MIN`, shared with raw downloads. Only lookups that find nothing (404 or 410) spend from it; a lookup that finds the file costs nothing.",
         "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
@@ -707,7 +730,7 @@
         }
       },
       "DownloadRateLimited": {
-        "description": "`RATE_LIMITED`: over `RATE_LIMIT_LOOKUPS_PER_MIN` for this client IP, shared with download pages.",
+        "description": "`RATE_LIMITED`: this client IP has spent `RATE_LIMIT_LOOKUPS_PER_MIN`, shared with download pages. Only lookups that find nothing (404 or 410) spend from it; a download, Range requests included, costs nothing.",
         "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },

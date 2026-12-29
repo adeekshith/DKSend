@@ -2,6 +2,7 @@ use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, Method, Request, StatusCode, Uri},
+    middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, get_service, post},
     Router,
@@ -146,6 +147,37 @@ impl RateLimiter {
     }
 
     fn acquire_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        self.check_at(key, now)?;
+        self.charge_at(key, now);
+        Ok(())
+    }
+
+    // Like acquire, without spending
+    fn check(&self, key: &str) -> Result<(), Duration> {
+        self.check_at(key, Instant::now())
+    }
+
+    fn check_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        let refill = self.refill_per_sec;
+        self.with_bucket(key, now, |bucket| match bucket.tokens {
+            tokens if tokens >= 1.0 => Ok(()),
+            tokens => Err(Duration::from_secs_f64((1.0 - tokens) / refill)),
+        })
+    }
+
+    // Spends a request whether or not one is left: requests that passed the
+    // check together all pay, so a burst runs the bucket into debt and waits
+    // it off rather than slipping through
+    fn charge(&self, key: &str) {
+        self.charge_at(key, Instant::now());
+    }
+
+    fn charge_at(&self, key: &str, now: Instant) {
+        self.with_bucket(key, now, |bucket| bucket.tokens -= 1.0);
+    }
+
+    // The key's bucket, refilled up to now
+    fn with_bucket<T>(&self, key: &str, now: Instant, use_bucket: impl FnOnce(&mut Bucket) -> T) -> T {
         let mut buckets = self.buckets.lock().unwrap_or_else(|err| err.into_inner());
         if buckets.len() > 10_000 {
             // A fully refilled bucket behaves like a fresh one, so it can go
@@ -163,18 +195,37 @@ impl RateLimiter {
         let elapsed = now.duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
         bucket.last = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(Duration::from_secs_f64((1.0 - bucket.tokens) / self.refill_per_sec))
-        }
+        use_bucket(bucket)
     }
 }
 
-// How long `key` must wait, if the limiter is on and its bucket is empty
+// How long `key` must wait, if the limiter is on and its bucket is empty;
+// spends a request otherwise
 fn throttled(limiter: &Option<RateLimiter>, key: &str) -> Option<Duration> {
     limiter.as_ref()?.acquire(key).err()
+}
+
+// The same check without spending: lookups pay only for misses (charge_misses)
+fn blocked(limiter: &Option<RateLimiter>, key: &str) -> Option<Duration> {
+    limiter.as_ref()?.check(key).err()
+}
+
+// Guessing share codes only ever finds nothing, so only a 404 or 410 spends
+// lookup tokens. A recipient loading a collection's thumbnails, or resuming a
+// download with Range requests, finds what it asks for and pays nothing. The
+// lookup handlers still turn away a client whose misses emptied its bucket.
+async fn charge_misses(
+    State(state): State<AppState>,
+    ClientAddr(client_addr): ClientAddr,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let client = client_ip(request.headers(), client_addr.as_ref(), &state.config.trusted_proxies);
+    let response = next.run(request).await;
+    if let (Some(limiter), StatusCode::NOT_FOUND | StatusCode::GONE) = (&state.lookup_limiter, response.status()) {
+        limiter.charge(&client);
+    }
+    response
 }
 
 // A TRUSTED_PROXIES entry: an address and prefix length (a bare IP is a /32 or /128)
@@ -579,6 +630,7 @@ async fn shutdown_signal() {
 const STATIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 fn build_router(state: AppState) -> Router {
+    let misses = axum::middleware::from_fn_with_state(state.clone(), charge_misses);
     let static_service = get_service(ServeDir::new("static")).layer(
         SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
@@ -623,6 +675,7 @@ fn build_router(state: AppState) -> Router {
         .fallback(unrouted_path)
         .method_not_allowed_fallback(unrouted_method)
         .with_state(state)
+        .layer(misses)
         // Pages are never cacheable: they carry expiry countdowns and, on the
         // delete-confirm and admin pages, a token. Inner layers have already
         // set their own value by the time this runs, so if_not_present leaves
@@ -896,6 +949,18 @@ async fn joinable_collection(
     Ok(collection)
 }
 
+// What an upload has settled before its first byte is read
+struct PreparedUpload {
+    collection: Option<CollectionRecord>,
+    storage_left: Option<u64>,
+    filename: String,
+    lifetime: Duration,
+    warning: Option<String>,
+    code: String,
+    file_path: PathBuf,
+    file: File,
+}
+
 async fn handle_upload(
     state: AppState,
     client_addr: Option<SocketAddr>,
@@ -905,19 +970,47 @@ async fn handle_upload(
 ) -> Response {
     let response_mode = upload_response_mode(&headers, &params);
     let client = client_ip(&headers, client_addr.as_ref(), &state.config.trusted_proxies);
+    match prepare_upload(&state, &headers, &params, &client, response_mode).await {
+        Ok(prepared) => store_upload(&state, &headers, &client, response_mode, prepared, body).await,
+        Err(refused) => {
+            discard_unread_body(&headers, body, state.config.max_file_size).await;
+            refused
+        }
+    }
+}
 
-    if let Some(refused) = refuse_upload(&state, &headers, &client, response_mode, "upload") {
-        return refused;
+// Firefox and Safari, still sending a body when an early reply arrives, see
+// the closed connection instead of the reply, so a refused upload's body is
+// read first. A client that sent Expect: 100-continue, as curl does, has
+// sent none: it waits for this reply.
+async fn discard_unread_body(headers: &HeaderMap, body: Body, limit: u64) {
+    let waiting = headers
+        .get(header::EXPECT)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    if !waiting {
+        discard_body(body, limit, DRAIN_IDLE).await;
+    }
+}
+
+// Every check that can refuse an upload before its body is read
+async fn prepare_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &UploadQuery,
+    client: &str,
+    response_mode: UploadResponseMode,
+) -> Result<PreparedUpload, Response> {
+    if let Some(refused) = refuse_upload(state, headers, client, response_mode, "upload") {
+        return Err(refused);
     }
 
-    // Checked before the body is read, so a refused file costs no bandwidth
     let collection = match params.collection.as_deref().filter(|code| !code.is_empty()) {
         None => None,
-        Some(code) => match joinable_collection(&state, code, &headers).await {
+        Some(code) => match joinable_collection(state, code, headers).await {
             Ok(collection) => Some(collection),
             Err((status, code, message)) => {
-                log_access(&state.config, "upload", &[("ip", &client), ("status", status.as_str())]);
-                return upload_error(response_mode, status, code, message);
+                log_access(&state.config, "upload", &[("ip", client), ("status", status.as_str())]);
+                return Err(upload_error(response_mode, status, code, message));
             }
         },
     };
@@ -928,33 +1021,33 @@ async fn handle_upload(
         Some(value) => match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
             Some(length) => Some(length),
             None => {
-                return upload_error(
+                return Err(upload_error(
                     response_mode,
                     StatusCode::BAD_REQUEST,
                     "CONTENT_LENGTH_INVALID",
                     "Content-Length must be a valid number.",
-                )
+                ))
             }
         },
         None => None,
     };
 
     if content_length == Some(0) {
-        return upload_error(
+        return Err(upload_error(
             response_mode,
             StatusCode::BAD_REQUEST,
             "FILE_EMPTY",
             "Cannot upload an empty file.",
-        );
+        ));
     }
 
     if content_length.is_some_and(|length| length > state.config.max_file_size) {
-        return upload_error(
+        return Err(upload_error(
             response_mode,
             StatusCode::PAYLOAD_TOO_LARGE,
             "FILE_TOO_LARGE",
             "File exceeds the configured size limit.",
-        );
+        ));
     }
 
     // Usage is summed from the DB rather than the filesystem: every live file
@@ -970,17 +1063,17 @@ async fn handle_upload(
         {
             Ok(value) => value.max(0) as u64,
             Err(_) => {
-                return upload_error(
+                return Err(upload_error(
                     response_mode,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "STORAGE_CHECK_FAILED",
                     "Could not check storage usage.",
-                )
+                ))
             }
         };
         let left = cap.saturating_sub(used);
         if content_length.is_some_and(|length| length > left) {
-            return storage_full(&state.config, response_mode, &client);
+            return Err(storage_full(&state.config, response_mode, client));
         }
         Some(left)
     } else {
@@ -996,12 +1089,12 @@ async fn handle_upload(
         None => match requested_lifetime(params.expires.as_deref(), &state.config) {
             Some(requested) => requested,
             None => {
-                return upload_error(
+                return Err(upload_error(
                     response_mode,
                     StatusCode::BAD_REQUEST,
                     "EXPIRY_INVALID",
                     EXPIRY_FORMAT,
-                )
+                ))
             }
         },
     };
@@ -1009,28 +1102,40 @@ async fn handle_upload(
     let code = match generate_code(&state.pool, &state.config).await {
         Ok(code) => code,
         Err(_) => {
-            return upload_error(
+            return Err(upload_error(
                 response_mode,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CODE_GENERATION_FAILED",
                 "Could not allocate a share code. Please retry.",
-            )
+            ))
         }
     };
 
     let file_path = upload_file_path(&state.config, &code);
-    let mut file = match File::create(&file_path).await {
+    let file = match File::create(&file_path).await {
         Ok(file) => file,
         Err(_) => {
-            return upload_error(
+            return Err(upload_error(
                 response_mode,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "FILE_STORE_FAILED",
                 "Could not store the uploaded file.",
-            )
+            ))
         }
     };
 
+    Ok(PreparedUpload { collection, storage_left, filename, lifetime, warning, code, file_path, file })
+}
+
+async fn store_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    client: &str,
+    response_mode: UploadResponseMode,
+    prepared: PreparedUpload,
+    body: Body,
+) -> Response {
+    let PreparedUpload { collection, storage_left, filename, lifetime, warning, code, file_path, mut file } = prepared;
     let mut size_written: u64 = 0;
     let mut hasher = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
@@ -1123,11 +1228,14 @@ async fn handle_upload(
     };
 
     // One statement, so a collection deleted or expired while the file
-    // streamed in refuses it rather than gaining a member nobody can list
+    // streamed in refuses it rather than gaining a member nobody can list,
+    // and a collection that took this code meanwhile refuses it too (see
+    // generate_code)
     let inserted = sqlx::query(
         "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, crc32, created_at, expires_at, delete_token, collection) \
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 \
-         WHERE ?10 IS NULL OR EXISTS (SELECT 1 FROM collections WHERE code = ?10 AND expires_at > ?7)",
+         WHERE (?10 IS NULL OR EXISTS (SELECT 1 FROM collections WHERE code = ?10 AND expires_at > ?7)) \
+         AND NOT EXISTS (SELECT 1 FROM collections WHERE code = ?1)",
     )
     .bind(&record.code)
     .bind(&record.original_filename)
@@ -1143,6 +1251,15 @@ async fn handle_upload(
     .await;
     match inserted {
         Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) if code_is_a_collection(&state.pool, &record.code).await => {
+            let _ = fs::remove_file(&file_path).await;
+            return upload_error(
+                response_mode,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CODE_GENERATION_FAILED",
+                "Could not allocate a share code. Please retry.",
+            );
+        }
         Ok(_) => {
             let _ = fs::remove_file(&file_path).await;
             return upload_error(
@@ -1165,7 +1282,7 @@ async fn handle_upload(
 
     let size = size_written.to_string();
     let mut fields = vec![
-        ("ip", client.as_str()),
+        ("ip", client),
         ("status", "201"),
         ("code", record.code.as_str()),
         ("size", size.as_str()),
@@ -1238,8 +1355,10 @@ async fn create_collection(
         expires_at: expires_after(now, lifetime),
         delete_token: generate_delete_token(),
     };
+    // Refused if an upload took the code since generate_code checked
     let inserted = sqlx::query(
-        "INSERT INTO collections (code, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?)",
+        "INSERT INTO collections (code, created_at, expires_at, delete_token) SELECT ?1, ?2, ?3, ?4 \
+         WHERE NOT EXISTS (SELECT 1 FROM uploads WHERE code = ?1)",
     )
     .bind(&collection.code)
     .bind(collection.created_at.to_rfc3339())
@@ -1247,12 +1366,22 @@ async fn create_collection(
     .bind(&collection.delete_token)
     .execute(&state.pool)
     .await;
-    if inserted.is_err() {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB_WRITE_FAILED",
-            "Could not store the collection.",
-        );
+    match inserted {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CODE_GENERATION_FAILED",
+                "Could not allocate a share code. Please retry.",
+            )
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_WRITE_FAILED",
+                "Could not store the collection.",
+            )
+        }
     }
     log_access(
         &state.config,
@@ -1387,7 +1516,7 @@ async fn service_worker() -> Response {
 // and the share is lost: the upload page says so, and loading it sets the
 // worker up for the next share.
 async fn share_without_worker(body: Body) -> Redirect {
-    discard_body(body, SHARE_DRAIN_IDLE).await;
+    discard_body(body, u64::MAX, DRAIN_IDLE).await;
     Redirect::to("/?shared=unavailable")
 }
 
@@ -1397,15 +1526,21 @@ async fn share_opened_directly() -> Redirect {
 }
 
 // Long enough for a phone's upload to stall and recover
-const SHARE_DRAIN_IDLE: Duration = Duration::from_secs(30);
+const DRAIN_IDLE: Duration = Duration::from_secs(30);
 
 // A browser still sending a body doesn't follow an answer that arrives
 // first: it stalls, or shows a connection reset once the server hangs up.
-// So read to the end, however long the body, and give up only on a sender
-// that goes quiet for `idle`.
-async fn discard_body(body: Body, idle: Duration) {
+// So read up to `limit` bytes, and give up sooner only on a sender that
+// goes quiet for `idle`.
+async fn discard_body(body: Body, limit: u64, idle: Duration) {
     let mut stream = body.into_data_stream();
-    while let Ok(Some(Ok(_))) = tokio::time::timeout(idle, stream.next()).await {}
+    let mut read = 0;
+    while read < limit {
+        match tokio::time::timeout(idle, stream.next()).await {
+            Ok(Some(Ok(chunk))) => read += chunk.len() as u64,
+            _ => break,
+        }
+    }
 }
 
 // Hand-written; api_tests.rs holds it to the routes and to real responses
@@ -1470,7 +1605,7 @@ async fn download_page(
     let json = prefers_json(&headers);
     let html = |status, message: &str| html_error(status, message, &state.config);
 
-    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+    if let Some(wait) = blocked(&state.lookup_limiter, &client) {
         log_access(&state.config, "page", &[("ip", &client), ("status", "429")]);
         return rate_limited(
             negotiated_error(
@@ -1634,7 +1769,7 @@ async fn collection_zip(
         negotiated_error(json, StatusCode::INTERNAL_SERVER_ERROR, "SERVER_ERROR", "Server error.", plain_error)
     };
 
-    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+    if let Some(wait) = blocked(&state.lookup_limiter, &client) {
         log("429");
         return rate_limited(
             negotiated_error(
@@ -1674,14 +1809,80 @@ async fn collection_zip(
         return server_error();
     };
 
-    log("200");
-    let response = Response::builder()
+    let (etag, len) = (archive.etag(), archive.len());
+    let (status, range) = match requested_range(&headers, &etag, len) {
+        ByteRange::Whole => (StatusCode::OK, 0..len),
+        ByteRange::Part(range) => (StatusCode::PARTIAL_CONTENT, range),
+        ByteRange::Unsatisfiable => {
+            log("416");
+            // Bodiless for curl -C -, which reads it as already complete
+            let empty = |status: StatusCode, _: &str| {
+                (status, [(header::CONTENT_TYPE, "application/octet-stream")]).into_response()
+            };
+            let mut refused = negotiated_error(
+                json,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "RANGE_NOT_SATISFIABLE",
+                "The range starts past the end of the archive.",
+                empty,
+            );
+            if let Ok(size) = header::HeaderValue::from_str(&format!("bytes */{len}")) {
+                refused.headers_mut().insert(header::CONTENT_RANGE, size);
+            }
+            return refused;
+        }
+    };
+
+    log(status.as_str());
+    let mut response = Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, "application/zip")
-        .header(header::CONTENT_LENGTH, archive.len())
+        .header(header::CONTENT_LENGTH, range.end - range.start)
         .header(header::CONTENT_DISPOSITION, content_disposition("attachment", &format!("{code}.zip")))
         .header(header::CACHE_CONTROL, "private, max-age=0")
-        .body(Body::from_stream(archive.into_stream()));
-    response.unwrap_or_else(|_| server_error())
+        .header(header::ETAG, &etag)
+        .header(header::ACCEPT_RANGES, "bytes");
+    if status == StatusCode::PARTIAL_CONTENT {
+        let content_range = format!("bytes {}-{}/{len}", range.start, range.end - 1);
+        response = response.header(header::CONTENT_RANGE, content_range);
+    }
+    response
+        .body(Body::from_stream(archive.into_stream(range)))
+        .unwrap_or_else(|_| server_error())
+}
+
+enum ByteRange {
+    Whole,
+    Part(std::ops::Range<u64>),
+    Unsatisfiable,
+}
+
+// The single byte range asked for, so a long Download all can resume. Range
+// is honoured only for one range, and only if If-Range, when sent, names the
+// current ETag (RFC 9110 §13.1.5, §14.2); anything else gets it all.
+fn requested_range(headers: &HeaderMap, etag: &str, len: u64) -> ByteRange {
+    let Some(spec) = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().strip_prefix("bytes="))
+    else {
+        return ByteRange::Whole;
+    };
+    let stale = headers.get(header::IF_RANGE).is_some_and(|validator| validator.as_bytes() != etag.as_bytes());
+    let Some((first, last)) = spec.split_once('-').filter(|_| !stale && !spec.contains(',')) else {
+        return ByteRange::Whole;
+    };
+    let range = match (first.trim().parse::<u64>(), last.trim().parse::<u64>()) {
+        (Ok(first), Ok(last)) if first <= last => first..len.min(last + 1),
+        (Ok(first), Err(_)) if last.trim().is_empty() => first..len,
+        (Err(_), Ok(suffix)) if first.trim().is_empty() => len.saturating_sub(suffix)..len,
+        _ => return ByteRange::Whole,
+    };
+    if range.is_empty() {
+        ByteRange::Unsatisfiable
+    } else {
+        ByteRange::Part(range)
+    }
 }
 
 // None if a member lacks a CRC-32, which only uploads from before collections
@@ -1745,7 +1946,7 @@ async fn raw_download(
         negotiated_error(json, StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", plain_error)
     };
 
-    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+    if let Some(wait) = blocked(&state.lookup_limiter, &client) {
         log_access(&state.config, "download", &[("ip", &client), ("status", "429")]);
         return rate_limited(
             negotiated_error(
@@ -2470,6 +2671,10 @@ async fn fetch_collection_files(pool: &Pool<Sqlite>, code: &str) -> Result<Vec<U
     rows.iter().map(record_from_row).collect()
 }
 
+async fn code_is_a_collection(pool: &Pool<Sqlite>, code: &str) -> bool {
+    matches!(fetch_collection(pool, code).await, Ok(Some(_)))
+}
+
 async fn fetch_shared(pool: &Pool<Sqlite>, code: &str) -> Result<Option<Shared>, anyhow::Error> {
     if let Some(record) = fetch_upload(pool, code).await? {
         return Ok(Some(Shared::File(record)));
@@ -2769,7 +2974,10 @@ async fn generate_code(pool: &Pool<Sqlite>, config: &AppConfig) -> Result<String
             if is_reserved_code(&code) {
                 continue;
             }
-            // Files and collections share one namespace: /{code} resolves either
+            // Files and collections share one namespace: /{code} resolves either.
+            // No constraint spans the two tables, so each insert also checks
+            // the other in the same statement, which SQLite runs as one
+            // write: of two picks of one code at once, only one lands.
             let exists = sqlx::query("SELECT 1 FROM uploads WHERE code = ?1 UNION ALL SELECT 1 FROM collections WHERE code = ?1")
                 .bind(&code)
                 .fetch_optional(pool)
@@ -3359,6 +3567,8 @@ fn tile_kind(name: &str, kind: Option<&'static FileKind>) -> String {
 mod api_tests;
 #[cfg(test)]
 mod collection_tests;
+#[cfg(test)]
+mod limit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5396,7 +5606,7 @@ mod tests {
     async fn a_share_body_that_stops_arriving_is_given_up_on() {
         let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"part")) })
             .chain(futures_util::stream::pending());
-        tokio::time::timeout(Duration::from_secs(5), discard_body(Body::from_stream(stalled), Duration::from_millis(50)))
+        tokio::time::timeout(Duration::from_secs(5), discard_body(Body::from_stream(stalled), u64::MAX, Duration::from_millis(50)))
             .await
             .expect("gives up once the sender goes quiet");
     }

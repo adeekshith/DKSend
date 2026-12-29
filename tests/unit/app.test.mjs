@@ -380,6 +380,18 @@ describe('drag and drop upload', () => {
     assert.equal(labelMatches.length, 4, 'expected four row-label spans');
   });
 
+  it('names every link field in the result block', async () => {
+    const file = { name: 'doc.pdf', size: 2048 };
+    dom.dropZone.dispatchEvent(
+      makeEvent('drop', { dataTransfer: { files: [file] } }),
+    );
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await new Promise((r) => setTimeout(r, 10));
+    const fields = dom.resultDiv.innerHTML.match(/<input[^>]*>/g) || [];
+    const names = fields.map((field) => field.match(/aria-label="([^"]*)"/)?.[1]);
+    assert.deepEqual(names, ['Page link', 'Raw link', 'SHA-256', 'Delete link']);
+  });
+
   it('renders the delete link with a copy button', async () => {
     const file = { name: 'doc.pdf', size: 2048 };
     dom.dropZone.dispatchEvent(
@@ -556,7 +568,7 @@ describe('drag and drop upload', () => {
     assert.ok(!dom2.uploadForm.classList.contains('hidden'), 'form stays visible');
   });
 
-  it('shows a network error message when the request fails', async () => {
+  it('shows a network error message when the request keeps failing', async () => {
     const dom2 = makeDom();
     const ctx2 = loadApp(dom2, { manual: true });
     const file = { name: 'f.txt', size: 10 };
@@ -564,9 +576,13 @@ describe('drag and drop upload', () => {
       makeEvent('drop', { dataTransfer: { files: [file] } }),
     );
     dom2.uploadForm.dispatchEvent(makeEvent('submit'));
+    // The first try and its three retries
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await new Promise((r) => setTimeout(r, 10));
+      ctx2.instances[attempt].fail();
+    }
     await new Promise((r) => setTimeout(r, 10));
-    ctx2.instances[0].fail();
-    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ctx2.instances.length, 4);
     assert.ok(dom2.resultDiv.innerHTML.includes('Network error'));
   });
 
@@ -907,6 +923,30 @@ describe('one link for many files', () => {
     assert.ok(dom.uploadForm.classList.contains('hidden'));
   });
 
+  it("names the card's link fields and lists a Delete link for each file that landed", async () => {
+    const dom = makeDom();
+    loadApp(dom, {
+      responses: [
+        { status: 201, json: COLLECTION_JSON },
+        { status: 201, json: { ...fileJson('a.txt', 10), delete_url: 'http://localhost/delete/aaa?token=t1' } },
+        { status: 413, json: { success: false, error: { message: 'too big' } } },
+      ],
+    });
+    dom.oneLink.checked = true;
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.bin', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+
+    const html = dom.resultDiv.innerHTML;
+    assert.ok(html.includes(`readonly aria-label="Page link" value="${COLLECTION_JSON.page_url}"`), html);
+    assert.ok(html.includes(`readonly aria-label="Delete all link" value="${COLLECTION_JSON.delete_url}"`), html);
+    assert.ok(
+      html.includes('<a class="file-delete" href="http://localhost/delete/aaa?token=t1" target="_blank" rel="noopener" aria-label="Delete a.txt">Delete</a>'),
+      html,
+    );
+    assert.ok(!html.includes('aria-label="Delete b.bin"'), 'a failed file has nothing to delete');
+  });
+
   it('keeps separate links when the option is off', async () => {
     const dom = makeDom();
     const ctx = loadApp(dom);
@@ -972,6 +1012,35 @@ describe('one link for many files', () => {
     assert.ok(delays.includes(3000), `waited ${delays}`);
     assert.ok(shown.some((html) => html.includes('Waiting for the server…') && html.includes('in 3 s')), shown.join('\n'));
     ctx.instances[1].respond({ status: 201, json: SUCCESS_JSON });
+    await new Promise((r) => queueMicrotask(r));
+    await new Promise((r) => queueMicrotask(r));
+    assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));
+  });
+
+  it('sends a file again after a dropped connection, waiting 1, 2, then 4 seconds', async () => {
+    const dom = makeDom();
+    const delays = [];
+    const shown = [];
+    const ctx = loadApp(dom, {
+      manual: true,
+      setTimeout: (fn, ms) => {
+        delays.push(ms);
+        shown.push(dom.resultDiv.innerHTML);
+        fn();
+      },
+    });
+    pick(dom, [{ name: 'a.txt', size: 10 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      ctx.instances[attempt].fail();
+      await new Promise((r) => queueMicrotask(r));
+      await new Promise((r) => queueMicrotask(r));
+    }
+    assert.equal(ctx.instances.length, 4, 'the same file goes again each time');
+    assert.ok(ctx.instances.every((xhr) => xhr.url === ctx.instances[0].url));
+    assert.deepEqual(delays, [1000, 2000, 4000]);
+    assert.ok(shown.every((html) => html.includes('The connection dropped. Retrying a.txt in')), shown.join('\n'));
+    ctx.instances[3].respond({ status: 201, json: SUCCESS_JSON });
     await new Promise((r) => queueMicrotask(r));
     await new Promise((r) => queueMicrotask(r));
     assert.ok(dom.resultDiv.innerHTML.includes('<h3>Uploaded</h3>'));

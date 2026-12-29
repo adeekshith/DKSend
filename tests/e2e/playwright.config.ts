@@ -27,5 +27,9 @@ export default defineConfig({
   },
   projects: [
     { name: 'chromium', use: { browserName: 'chromium' } },
+    // Firefox and WebKit treat a reply that arrives while they are still
+    // sending differently from Chromium, so the upload-limit spec runs there too
+    { name: 'firefox', use: { browserName: 'firefox' }, testMatch: 'upload-limits.spec.ts' },
+    { name: 'webkit', use: { browserName: 'webkit' }, testMatch: 'upload-limits.spec.ts' },
   ],
 });
