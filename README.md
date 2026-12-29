@@ -83,6 +83,8 @@ The web UI has a **File / Text** toggle. Switch to **Text**, paste or type into 
 
 Text uploads (anything that is valid UTF-8 and under 256 KB — pasted notes, configs, `.log`/`.csv` files) render inline on the download page with a copy button, so recipients can read them without downloading.
 
+Code and config files up to 100 KB and 5,000 lines are syntax-coloured in the browser, picked by name: JavaScript, TypeScript, JSON, Python, Rust, Go, Java, C, C++, C#, shell, YAML, TOML, INI, SQL, HTML/XML, CSS, Markdown, diffs, Dockerfiles, Makefiles and `.log` files. The server still sends plain text; the page loads the highlighter only when a grammar applies, and colours the text through the CSS Custom Highlight API without changing it, so Copy and selection are unaffected. Browsers without the API, or without JavaScript, show plain text.
+
 Images (PNG, JPEG, GIF, WebP, AVIF), video (MP4, WebM), audio (MP3, M4A, AAC, Ogg, WAV, FLAC) and PDFs show on the page too; a PDF, or an image over 25 MB, through an Open in browser link. Their type is read from the file's first bytes, never from its name: the page names it beside the size and says so when the name's extension claims something else. The page shows them from `GET /raw/{code}/{filename}?inline=1`, which serves only those types as themselves, with `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy`; anything else, HTML and SVG included, still downloads. Other files keep the download-only view.
 
 ## Delete
@@ -308,3 +310,4 @@ SQLite with migrations in `migrations/`. Metadata is stored in `uploads.db` unde
 ## Vendored assets
 
 - `static/qr.js` — [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) v2.0.4 by Kazuhiko Arase, MIT license (header retained in the file).
+- `static/prism.js` — [Prism](https://github.com/PrismJS/prism) v1.30.0 by Lea Verou and contributors, MIT license (license in the file's header): the core and 25 grammars, used only to tokenize. 65 KB, 23 KB gzipped.
