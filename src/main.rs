@@ -1118,11 +1118,14 @@ async fn handle_upload(
     };
 
     // One statement, so a collection deleted or expired while the file
-    // streamed in refuses it rather than gaining a member nobody can list
+    // streamed in refuses it rather than gaining a member nobody can list,
+    // and a collection that took this code meanwhile refuses it too (see
+    // generate_code)
     let inserted = sqlx::query(
         "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, crc32, created_at, expires_at, delete_token, collection) \
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 \
-         WHERE ?10 IS NULL OR EXISTS (SELECT 1 FROM collections WHERE code = ?10 AND expires_at > ?7)",
+         WHERE (?10 IS NULL OR EXISTS (SELECT 1 FROM collections WHERE code = ?10 AND expires_at > ?7)) \
+         AND NOT EXISTS (SELECT 1 FROM collections WHERE code = ?1)",
     )
     .bind(&record.code)
     .bind(&record.original_filename)
@@ -1138,6 +1141,15 @@ async fn handle_upload(
     .await;
     match inserted {
         Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) if code_is_a_collection(&state.pool, &record.code).await => {
+            let _ = fs::remove_file(&file_path).await;
+            return upload_error(
+                response_mode,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CODE_GENERATION_FAILED",
+                "Could not allocate a share code. Please retry.",
+            );
+        }
         Ok(_) => {
             let _ = fs::remove_file(&file_path).await;
             return upload_error(
@@ -1233,8 +1245,10 @@ async fn create_collection(
         expires_at: expires_after(now, lifetime),
         delete_token: generate_delete_token(),
     };
+    // Refused if an upload took the code since generate_code checked
     let inserted = sqlx::query(
-        "INSERT INTO collections (code, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?)",
+        "INSERT INTO collections (code, created_at, expires_at, delete_token) SELECT ?1, ?2, ?3, ?4 \
+         WHERE NOT EXISTS (SELECT 1 FROM uploads WHERE code = ?1)",
     )
     .bind(&collection.code)
     .bind(collection.created_at.to_rfc3339())
@@ -1242,12 +1256,22 @@ async fn create_collection(
     .bind(&collection.delete_token)
     .execute(&state.pool)
     .await;
-    if inserted.is_err() {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB_WRITE_FAILED",
-            "Could not store the collection.",
-        );
+    match inserted {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CODE_GENERATION_FAILED",
+                "Could not allocate a share code. Please retry.",
+            )
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_WRITE_FAILED",
+                "Could not store the collection.",
+            )
+        }
     }
     log_access(
         &state.config,
@@ -1666,14 +1690,80 @@ async fn collection_zip(
         return server_error();
     };
 
-    log("200");
-    let response = Response::builder()
+    let (etag, len) = (archive.etag(), archive.len());
+    let (status, range) = match requested_range(&headers, &etag, len) {
+        ByteRange::Whole => (StatusCode::OK, 0..len),
+        ByteRange::Part(range) => (StatusCode::PARTIAL_CONTENT, range),
+        ByteRange::Unsatisfiable => {
+            log("416");
+            // Bodiless for curl -C -, which reads it as already complete
+            let empty = |status: StatusCode, _: &str| {
+                (status, [(header::CONTENT_TYPE, "application/octet-stream")]).into_response()
+            };
+            let mut refused = negotiated_error(
+                json,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "RANGE_NOT_SATISFIABLE",
+                "The range starts past the end of the archive.",
+                empty,
+            );
+            if let Ok(size) = header::HeaderValue::from_str(&format!("bytes */{len}")) {
+                refused.headers_mut().insert(header::CONTENT_RANGE, size);
+            }
+            return refused;
+        }
+    };
+
+    log(status.as_str());
+    let mut response = Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, "application/zip")
-        .header(header::CONTENT_LENGTH, archive.len())
+        .header(header::CONTENT_LENGTH, range.end - range.start)
         .header(header::CONTENT_DISPOSITION, content_disposition("attachment", &format!("{code}.zip")))
         .header(header::CACHE_CONTROL, "private, max-age=0")
-        .body(Body::from_stream(archive.into_stream()));
-    response.unwrap_or_else(|_| server_error())
+        .header(header::ETAG, &etag)
+        .header(header::ACCEPT_RANGES, "bytes");
+    if status == StatusCode::PARTIAL_CONTENT {
+        let content_range = format!("bytes {}-{}/{len}", range.start, range.end - 1);
+        response = response.header(header::CONTENT_RANGE, content_range);
+    }
+    response
+        .body(Body::from_stream(archive.into_stream(range)))
+        .unwrap_or_else(|_| server_error())
+}
+
+enum ByteRange {
+    Whole,
+    Part(std::ops::Range<u64>),
+    Unsatisfiable,
+}
+
+// The single byte range asked for, so a long Download all can resume. Range
+// is honoured only for one range, and only if If-Range, when sent, names the
+// current ETag (RFC 9110 §13.1.5, §14.2); anything else gets it all.
+fn requested_range(headers: &HeaderMap, etag: &str, len: u64) -> ByteRange {
+    let Some(spec) = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().strip_prefix("bytes="))
+    else {
+        return ByteRange::Whole;
+    };
+    let stale = headers.get(header::IF_RANGE).is_some_and(|validator| validator.as_bytes() != etag.as_bytes());
+    let Some((first, last)) = spec.split_once('-').filter(|_| !stale && !spec.contains(',')) else {
+        return ByteRange::Whole;
+    };
+    let range = match (first.trim().parse::<u64>(), last.trim().parse::<u64>()) {
+        (Ok(first), Ok(last)) if first <= last => first..len.min(last + 1),
+        (Ok(first), Err(_)) if last.trim().is_empty() => first..len,
+        (Err(_), Ok(suffix)) if first.trim().is_empty() => len.saturating_sub(suffix)..len,
+        _ => return ByteRange::Whole,
+    };
+    if range.is_empty() {
+        ByteRange::Unsatisfiable
+    } else {
+        ByteRange::Part(range)
+    }
 }
 
 // None if a member lacks a CRC-32, which only uploads from before collections
@@ -2462,6 +2552,10 @@ async fn fetch_collection_files(pool: &Pool<Sqlite>, code: &str) -> Result<Vec<U
     rows.iter().map(record_from_row).collect()
 }
 
+async fn code_is_a_collection(pool: &Pool<Sqlite>, code: &str) -> bool {
+    matches!(fetch_collection(pool, code).await, Ok(Some(_)))
+}
+
 async fn fetch_shared(pool: &Pool<Sqlite>, code: &str) -> Result<Option<Shared>, anyhow::Error> {
     if let Some(record) = fetch_upload(pool, code).await? {
         return Ok(Some(Shared::File(record)));
@@ -2761,7 +2855,10 @@ async fn generate_code(pool: &Pool<Sqlite>, config: &AppConfig) -> Result<String
             if is_reserved_code(&code) {
                 continue;
             }
-            // Files and collections share one namespace: /{code} resolves either
+            // Files and collections share one namespace: /{code} resolves either.
+            // No constraint spans the two tables, so each insert also checks
+            // the other in the same statement, which SQLite runs as one
+            // write: of two picks of one code at once, only one lands.
             let exists = sqlx::query("SELECT 1 FROM uploads WHERE code = ?1 UNION ALL SELECT 1 FROM collections WHERE code = ?1")
                 .bind(&code)
                 .fetch_optional(pool)
