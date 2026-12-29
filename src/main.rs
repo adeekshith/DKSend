@@ -1227,7 +1227,7 @@ async fn store_upload(
         }
         if storage_left.is_some_and(|left| size_written > left) {
             let _ = fs::remove_file(&file_path).await;
-            return storage_full(&state.config, response_mode, &client);
+            return storage_full(&state.config, response_mode, client);
         }
         if file.write_all(&chunk).await.is_err() {
             let _ = fs::remove_file(&file_path).await;
@@ -1355,7 +1355,7 @@ async fn store_upload(
     }
     log_access(&state.config, "upload", &fields);
 
-    let base_url = resolve_base_url(&state.config, &headers);
+    let base_url = resolve_base_url(&state.config, headers);
     let delete_url = delete_url(&base_url, &record.code, &record.delete_token);
     let file = FileInfo::new(&record, &base_url, now);
     let download_page_url = file.download_page_url.clone();
