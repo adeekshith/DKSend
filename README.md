@@ -292,7 +292,7 @@ docker run --rm dksend-e2e
 docker run --rm dksend-e2e npx playwright test --project=firefox
 ```
 
-Smoke test of the release image (needs `curl`, `jq` and `sha256sum`):
+Smoke test of the release image (needs `curl`, `jq`, `sha256sum` and `python3`):
 
 ```bash
 docker build -t dksend:smoke .

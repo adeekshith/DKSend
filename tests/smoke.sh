@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke-tests a built image: health, a token-protected upload and its raw
-# download, page, JSON info and delete, and that it runs as non-root.
-# Needs docker, curl, jq and sha256sum.
+# download, page, JSON info and delete, a collection and its zip, and that it
+# runs as non-root. Needs docker, curl, jq, sha256sum and python3.
 #
 #   docker build -t dksend:smoke . && tests/smoke.sh dksend:smoke
 set -euo pipefail
@@ -91,3 +91,22 @@ for url in "$raw_url" "$page_url"; do
   [[ $(status_of "$url") == 404 ]] || fail "$url still served after delete"
 done
 ok "deleted, then 404"
+
+curl -fs -X POST -H "X-Upload-Token: $token" "$base/collections" >"$work/collection.json" || fail "create a collection"
+collection=$(jq -r .code "$work/collection.json")
+head -c 4096 /dev/urandom >"$work/second.bin"
+for file in payload second.bin; do
+  curl -fs -H "X-Upload-Token: $token" -H "X-Collection-Token: $(jq -r .delete_token "$work/collection.json")" \
+    --upload-file "$work/$file" "$base/?name=$file&collection=$collection" >/dev/null || fail "upload $file into the collection"
+done
+curl -fsL -H 'Accept: text/html' "$(jq -r .page_url "$work/collection.json")" >"$work/collection.html" ||
+  fail "collection page"
+grep -q 'second.bin' "$work/collection.html" || fail "the collection page does not list its files"
+curl -fs "$(jq -r .zip_url "$work/collection.json")" >"$work/collection.zip" || fail "collection zip"
+python3 -I -m zipfile -e "$work/collection.zip" "$work/unzipped" || fail "the zip does not open"
+for file in payload second.bin; do
+  cmp -s "$work/$file" "$work/unzipped/$file" || fail "$file in the zip differs"
+done
+curl -fs -X DELETE "$(jq -r .delete_url "$work/collection.json")" >/dev/null || fail "delete the collection"
+[[ $(status_of "$(jq -r .zip_url "$work/collection.json")") == 404 ]] || fail "the zip is still served after delete"
+ok "collection $collection: page, zip holds both files byte for byte, deleted"
