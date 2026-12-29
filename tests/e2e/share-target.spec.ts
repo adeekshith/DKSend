@@ -1,53 +1,9 @@
 import { test, expect, Page } from '@playwright/test';
 import { createHash, randomBytes } from 'crypto';
-import { writeFileSync, mkdtempSync } from 'fs';
-import { join } from 'path';
-import { tmpdir } from 'os';
+import { openWithWorker, shareFromMenu, tempFile } from './share-menu';
 
 const ORIGIN = 'http://localhost:3000';
 const DEFAULT_LABEL = 'Drag & drop or click to choose a file';
-
-type Share = { files?: string[]; title?: string; text?: string; url?: string };
-
-// What Chrome does with the manifest's share_target: a multipart form POST
-// to /share, files under "files" and the text parts under their own names
-async function shareFromMenu(page: Page, { files = [], ...fields }: Share) {
-  await page.evaluate((fields) => {
-    const form = document.createElement('form');
-    form.id = 'share-menu';
-    form.method = 'post';
-    form.action = '/share';
-    form.enctype = 'multipart/form-data';
-    form.hidden = true;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.name = 'files';
-    input.multiple = true;
-    form.append(input);
-    for (const [name, value] of Object.entries(fields)) {
-      const field = document.createElement('input');
-      field.name = name;
-      field.value = value as string;
-      form.append(field);
-    }
-    document.body.append(form);
-  }, fields);
-  if (files.length) {
-    await page.locator('#share-menu input[type=file]').setInputFiles(files);
-  }
-  await page.locator('#share-menu').evaluate((form: HTMLFormElement) => form.submit());
-}
-
-async function openWithWorker(page: Page) {
-  await page.goto('/');
-  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-}
-
-function tempFile(name: string, contents: string | Buffer) {
-  const path = join(mkdtempSync(join(tmpdir(), 'share-')), name);
-  writeFileSync(path, contents);
-  return path;
-}
 
 const storedShare = (page: Page) => page.evaluate(() => caches.has('dksend-share'));
 
@@ -131,7 +87,8 @@ test.describe('installed app and Share-to', () => {
     await expect(page.locator('[data-result] .hash-row input')).toHaveValue(sha256);
   });
 
-  test('a share bigger than the storage left says so and selects nothing', async ({ page }) => {
+  test('a share bigger than the storage left says so and selects nothing', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'it shrinks the storage quota over CDP, which only Chromium has');
     await openWithWorker(page);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Storage.overrideQuotaForOrigin', { origin: ORIGIN, quotaSize: 1024 * 1024 });
