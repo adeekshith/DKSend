@@ -777,7 +777,7 @@ const SERVER_SOURCE: &str = include_str!("main.rs");
 const METHODS: [&str; 8] = ["get", "put", "post", "delete", "patch", "head", "options", "trace"];
 // Pages for people and the browser plumbing behind them, outside the API;
 // /static serves their assets
-const HTML_ONLY: [(&str, &str); 9] = [
+const HTML_ONLY: [(&str, &str); 10] = [
     ("/", "get"),
     ("/admin", "get"),
     ("/admin", "post"),
@@ -785,6 +785,7 @@ const HTML_ONLY: [(&str, &str); 9] = [
     ("/delete/{code}", "get"),
     ("/delete/{code}", "post"),
     ("/manifest.webmanifest", "get"),
+    ("/share", "get"),
     ("/share", "post"),
     ("/sw.js", "get"),
 ];
