@@ -139,6 +139,8 @@ test.describe('Copy text', () => {
   });
 
   test('blank lines keep the height of a line', async ({ page }) => {
+    // Wide enough that the CJK and emoji line never wraps, whatever the fonts
+    await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto(await share(page, 'blank.txt', NOTE));
     const heights = await page
       .locator('#file-contents .ln')

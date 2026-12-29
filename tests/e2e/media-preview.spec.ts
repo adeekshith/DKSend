@@ -38,6 +38,9 @@ const IMAGES = [
   ['clip.avif', 'AVIF image'],
 ];
 
+// Linux WebKit's GStreamer backend may read no duration from these streams
+const NO_DURATION_IN_LINUX_WEBKIT = ['clip.aac', 'clip.ogg'];
+
 const PLAYERS = [
   ['clip.mp4', 'video', 'MP4 video'],
   ['clip.webm', 'video', 'WebM video'],
@@ -95,8 +98,7 @@ for (const [file, tag, kind] of PLAYERS) {
     await expect.poll(async () => (await metadata(player)).ready).toBeGreaterThanOrEqual(1);
     const { duration, error } = await metadata(player);
     expect(error).toBeNull();
-    // Linux WebKit's GStreamer backend reads no duration from a raw ADTS stream
-    if (!(browserName === 'webkit' && file === 'clip.aac')) expect(duration).toBeGreaterThan(0);
+    if (!(browserName === 'webkit' && NO_DURATION_IN_LINUX_WEBKIT.includes(file))) expect(duration).toBeGreaterThan(0);
     await expect(metaLine(page)).toHaveText(new RegExp(`^${kind}\\s·\\s`));
   });
 }
