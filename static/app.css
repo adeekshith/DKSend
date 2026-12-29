@@ -339,6 +339,29 @@
     margin-top: 20px;
   }
 
+  /* A label that wraps its checkbox, so the whole line toggles it */
+  .check-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    margin-top: 14px;
+    font-size: 15px;
+    color: var(--ink);
+    cursor: pointer;
+  }
+
+  .check-row input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--accent);
+  }
+
+  #upload-form[data-mode="text"] .check-row {
+    display: none;
+  }
+
   .token-row {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -717,6 +740,82 @@
     width: 100%;
   }
 
+  /* --- collection page ----------------------------------------------------- */
+  /* min() lets a column shrink below 140px when the card itself is narrower,
+     so the grid can never push the page sideways. */
+  .file-grid {
+    list-style: none;
+    margin: 20px 0 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(140px, 100%), 1fr));
+    gap: 16px 12px;
+  }
+
+  .tile {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    color: inherit;
+    text-decoration: none;
+  }
+
+  /* A square either way: the thumbnail cropped to fill it, or the kind */
+  .tile-face {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+    border: 1px solid var(--stroke);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--card), var(--ink) 4%);
+  }
+
+  img.tile-face {
+    object-fit: cover;
+  }
+
+  .tile-kind {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    text-align: center;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .tile-name {
+    font-size: 14px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+  }
+
+  .tile:hover .tile-name {
+    text-decoration: underline;
+  }
+
+  .tile:hover .tile-face {
+    border-color: var(--stroke-strong);
+  }
+
+  .tile-size {
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .grid-empty {
+    margin: 20px 0 0;
+    color: var(--muted);
+  }
+
   /* Quiet by design: the share tools are one click away, not the page. */
   .share {
     margin-top: 20px;
@@ -772,6 +871,37 @@
 
   .file-card-error p {
     margin: 6px 0;
+  }
+
+  .result-note {
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .file-results {
+    margin-top: 16px;
+    text-align: left;
+  }
+
+  .file-results > summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  .file-results ul {
+    margin: 8px 0 0;
+    padding-left: 20px;
+  }
+
+  .file-results li {
+    margin: 4px 0;
+    overflow-wrap: anywhere;
+  }
+
+  .file-results .file-size {
+    color: var(--muted);
+    font-size: 13px;
   }
 
   .qr-block {
@@ -864,6 +994,12 @@
   .admin-table a {
     color: var(--link);
     font-weight: 600;
+  }
+
+  .admin-collection {
+    color: var(--muted);
+    font-size: 13px;
+    white-space: nowrap;
   }
 
   .result h3 {
