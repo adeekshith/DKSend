@@ -36,14 +36,30 @@ const fn shown(
     preview: Preview,
     extensions: &'static [&'static str],
 ) -> FileKind {
-    FileKind { label, article, inline: Some(Inline { mime, preview }), extensions }
+    FileKind {
+        label,
+        article,
+        inline: Some(Inline { mime, preview }),
+        extensions,
+    }
 }
 
 const fn program(label: &'static str, extensions: &'static [&'static str]) -> FileKind {
-    FileKind { label, article: "a", inline: None, extensions }
+    FileKind {
+        label,
+        article: "a",
+        inline: None,
+        extensions,
+    }
 }
 
-static PNG: FileKind = shown("PNG image", "a", "image/png", Preview::Image, &["png", "apng"]);
+static PNG: FileKind = shown(
+    "PNG image",
+    "a",
+    "image/png",
+    Preview::Image,
+    &["png", "apng"],
+);
 static JPEG: FileKind = shown(
     "JPEG image",
     "a",
@@ -53,26 +69,70 @@ static JPEG: FileKind = shown(
 );
 static GIF: FileKind = shown("GIF image", "a", "image/gif", Preview::Image, &["gif"]);
 static WEBP: FileKind = shown("WebP image", "a", "image/webp", Preview::Image, &["webp"]);
-static AVIF: FileKind = shown("AVIF image", "an", "image/avif", Preview::Image, &["avif", "avifs"]);
+static AVIF: FileKind = shown(
+    "AVIF image",
+    "an",
+    "image/avif",
+    Preview::Image,
+    &["avif", "avifs"],
+);
 // Whether an MP4 holds video is in its track boxes, often at the far end, so
 // an audio-only file under a video brand still counts as video; <video> plays it.
-static MP4: FileKind =
-    shown("MP4 video", "an", "video/mp4", Preview::Video, &["mp4", "m4v", "m4a", "m4b"]);
-static WEBM: FileKind = shown("WebM video", "a", "video/webm", Preview::Video, &["webm", "mkv"]);
+static MP4: FileKind = shown(
+    "MP4 video",
+    "an",
+    "video/mp4",
+    Preview::Video,
+    &["mp4", "m4v", "m4a", "m4b"],
+);
+static WEBM: FileKind = shown(
+    "WebM video",
+    "a",
+    "video/webm",
+    Preview::Video,
+    &["webm", "mkv"],
+);
 static MP3: FileKind = shown("MP3 audio", "an", "audio/mpeg", Preview::Audio, &["mp3"]);
-static M4A: FileKind =
-    shown("M4A audio", "an", "audio/mp4", Preview::Audio, &["m4a", "m4b", "mp4", "aac"]);
+static M4A: FileKind = shown(
+    "M4A audio",
+    "an",
+    "audio/mp4",
+    Preview::Audio,
+    &["m4a", "m4b", "mp4", "aac"],
+);
 static AAC: FileKind = shown("AAC audio", "an", "audio/aac", Preview::Audio, &["aac"]);
-static OGG: FileKind = shown("Ogg audio", "an", "audio/ogg", Preview::Audio, &["ogg", "oga", "opus"]);
-static WAV: FileKind = shown("WAV audio", "a", "audio/wav", Preview::Audio, &["wav", "wave"]);
+static OGG: FileKind = shown(
+    "Ogg audio",
+    "an",
+    "audio/ogg",
+    Preview::Audio,
+    &["ogg", "oga", "opus"],
+);
+static WAV: FileKind = shown(
+    "WAV audio",
+    "a",
+    "audio/wav",
+    Preview::Audio,
+    &["wav", "wave"],
+);
 static FLAC: FileKind = shown("FLAC audio", "a", "audio/flac", Preview::Audio, &["flac"]);
-static PDF: FileKind = shown("PDF document", "a", "application/pdf", Preview::Pdf, &["pdf"]);
+static PDF: FileKind = shown(
+    "PDF document",
+    "a",
+    "application/pdf",
+    Preview::Pdf,
+    &["pdf"],
+);
 static WINDOWS: FileKind = program(
     "Windows program",
-    &["exe", "dll", "sys", "scr", "com", "cpl", "ocx", "efi", "drv", "mui"],
+    &[
+        "exe", "dll", "sys", "scr", "com", "cpl", "ocx", "efi", "drv", "mui",
+    ],
 );
-static LINUX: FileKind =
-    program("Linux program", &["so", "o", "elf", "ko", "axf", "out", "appimage"]);
+static LINUX: FileKind = program(
+    "Linux program",
+    &["so", "o", "elf", "ko", "axf", "out", "appimage"],
+);
 static MACOS: FileKind = program("macOS program", &["dylib", "bundle", "o"]);
 
 static KINDS: [&FileKind; 17] = [
@@ -123,8 +183,10 @@ pub(crate) fn sniff(head: &[u8]) -> Option<&'static FileKind> {
         Some(&PDF)
     } else if has(0, b"\x7fELF") {
         Some(&LINUX)
-    } else if matches!(head, [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..] | [0xce | 0xcf, 0xfa, 0xed, 0xfe, ..])
-        || is_universal_binary(head)
+    } else if matches!(
+        head,
+        [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..] | [0xce | 0xcf, 0xfa, 0xed, 0xfe, ..]
+    ) || is_universal_binary(head)
     {
         Some(&MACOS)
     } else if has(0, b"MZ") && is_pe(head) {
@@ -142,7 +204,11 @@ fn iso_media(head: &[u8]) -> Option<&'static FileKind> {
     let ftyp = &head[..size.min(head.len())];
     let compatible = ftyp.get(16..).unwrap_or_default().chunks_exact(4);
     let brands: Vec<&[u8]> = ftyp.get(8..12).into_iter().chain(compatible).collect();
-    let any = |names: &[&[u8; 4]]| brands.iter().any(|brand| names.iter().any(|name| brand == name));
+    let any = |names: &[&[u8; 4]]| {
+        brands
+            .iter()
+            .any(|brand| names.iter().any(|name| brand == name))
+    };
     if any(&[b"avif", b"avis"]) {
         Some(&AVIF)
     } else if any(&[b"mif1", b"msf1"]) {
@@ -161,7 +227,9 @@ fn iso_media(head: &[u8]) -> Option<&'static FileKind> {
 // The EBML header names its DocType, 4 bytes long: "webm", where other
 // Matroska files say "matroska".
 fn is_webm(head: &[u8]) -> bool {
-    head.windows(7).take(64).any(|window| window == b"\x42\x82\x84webm")
+    head.windows(7)
+        .take(64)
+        .any(|window| window == b"\x42\x82\x84webm")
 }
 
 // After 0xFF: the rest of an 11-bit sync, an MPEG version that isn't the
@@ -192,7 +260,9 @@ fn is_ogg_audio(head: &[u8]) -> bool {
         return false;
     };
     let packet = head.get(27 + segments as usize..).unwrap_or_default();
-    [&b"OpusHead"[..], b"\x01vorbis", b"\x7fFLAC"].iter().any(|codec| packet.starts_with(codec))
+    [&b"OpusHead"[..], b"\x01vorbis", b"\x7fFLAC"]
+        .iter()
+        .any(|codec| packet.starts_with(codec))
 }
 
 // Java class files share 0xCAFEBABE; where a universal binary counts its
@@ -226,7 +296,10 @@ pub(crate) fn name_mismatch(filename: &str, kind: &FileKind) -> Option<String> {
     let claims_something = OTHER_EXTENSIONS.contains(&lower.as_str())
         || KINDS.iter().any(|known| claimed(known.extensions));
     (claims_something && !claimed(kind.extensions)).then(|| {
-        format!("This file's name says .{extension}, but it is {} {}.", kind.article, kind.label)
+        format!(
+            "This file's name says .{extension}, but it is {} {}.",
+            kind.article, kind.label
+        )
     })
 }
 
@@ -236,7 +309,8 @@ pub(crate) mod tests {
 
     // Real minimal headers, as the tools that write these formats lay them out
     pub(crate) const PNG_1X1: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
-    const JPEG_JFIF: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb";
+    const JPEG_JFIF: &[u8] =
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb";
     const JPEG_EXIF: &[u8] = b"\xff\xd8\xff\xe1\x00\x16Exif\x00\x00MM\x00\x2a";
     const GIF87: &[u8] = b"GIF87a\x01\x00\x01\x00\x80\x00\x00";
     const GIF89: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00";
@@ -262,9 +336,11 @@ pub(crate) mod tests {
     const WAV_PCM: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data\x00\x00\x00\x00";
     const FLAC_STREAMINFO: &[u8] = b"fLaC\x00\x00\x00\x22\x10\x00\x10\x00\x00\x00\x0e\x00\x00\x0e\x0a\xc4\x40\xf0\x00\x00\x00\x00";
     const PDF_HEADER: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n";
-    const ELF_X86_64: &[u8] = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x3e\x00";
+    const ELF_X86_64: &[u8] =
+        b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x3e\x00";
     const MACHO_64: &[u8] = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01\x03\x00\x00\x00\x02\x00\x00\x00";
-    const MACHO_UNIVERSAL: &[u8] = b"\xca\xfe\xba\xbe\x00\x00\x00\x02\x01\x00\x00\x07\x00\x00\x00\x03";
+    const MACHO_UNIVERSAL: &[u8] =
+        b"\xca\xfe\xba\xbe\x00\x00\x00\x02\x01\x00\x00\x07\x00\x00\x00\x03";
     const JAVA_CLASS: &[u8] = b"\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x1d\x0a\x00";
 
     // A DOS header whose e_lfanew points at the PE signature, as linkers write it
@@ -296,14 +372,17 @@ pub(crate) mod tests {
         ]
     }
 
-    pub(crate) const HTML_PAGE: &[u8] = b"<!doctype html><html><script>alert(document.domain)</script></html>";
+    pub(crate) const HTML_PAGE: &[u8] =
+        b"<!doctype html><html><script>alert(document.domain)</script></html>";
 
     fn label(bytes: &[u8]) -> Option<&'static str> {
         sniff(bytes).map(|kind| kind.label)
     }
 
     fn served_as(bytes: &[u8]) -> Option<&'static str> {
-        sniff(bytes).and_then(|kind| kind.inline.as_ref()).map(|inline| inline.mime)
+        sniff(bytes)
+            .and_then(|kind| kind.inline.as_ref())
+            .map(|inline| inline.mime)
     }
 
     #[test]
@@ -326,13 +405,27 @@ pub(crate) mod tests {
 
     #[test]
     fn each_type_reads_as_its_kind() {
-        let labels: Vec<_> = inline_samples().iter().map(|(_, bytes, _)| label(bytes).unwrap()).collect();
+        let labels: Vec<_> = inline_samples()
+            .iter()
+            .map(|(_, bytes, _)| label(bytes).unwrap())
+            .collect();
         assert_eq!(
             labels,
             [
-                "PNG image", "JPEG image", "GIF image", "WebP image", "AVIF image", "MP4 video",
-                "WebM video", "MP3 audio", "M4A audio", "AAC audio", "Ogg audio", "WAV audio",
-                "FLAC audio", "PDF document",
+                "PNG image",
+                "JPEG image",
+                "GIF image",
+                "WebP image",
+                "AVIF image",
+                "MP4 video",
+                "WebM video",
+                "MP3 audio",
+                "M4A audio",
+                "AAC audio",
+                "Ogg audio",
+                "WAV audio",
+                "FLAC audio",
+                "PDF document",
             ]
         );
     }
@@ -363,7 +456,10 @@ pub(crate) mod tests {
             ("QuickTime", MOV),
             ("Matroska that isn't WebM", MKV_EBML),
             ("Ogg Theora video", OGG_THEORA),
-            ("RIFF that is neither WebP nor WAV", b"RIFF\x24\x00\x00\x00AVI LIST"),
+            (
+                "RIFF that is neither WebP nor WAV",
+                b"RIFF\x24\x00\x00\x00AVI LIST",
+            ),
             ("0xFF then a reserved MPEG version", b"\xff\xeb\x90\x64"),
             ("0xFF then a free-format bitrate", b"\xff\xfb\x00\x64"),
         ] {
@@ -375,10 +471,22 @@ pub(crate) mod tests {
     fn html_svg_and_xml_are_never_inline() {
         for (what, bytes) in [
             ("HTML", HTML_PAGE),
-            ("HTML in caps with a BOM", b"\xef\xbb\xbf<HTML><BODY onload=alert(1)>".as_slice()),
-            ("SVG", b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"),
-            ("XML", b"<?xml version=\"1.0\"?><x:script xmlns:x=\"http://www.w3.org/1999/xhtml\"/>"),
-            ("XHTML", b"<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"/>"),
+            (
+                "HTML in caps with a BOM",
+                b"\xef\xbb\xbf<HTML><BODY onload=alert(1)>".as_slice(),
+            ),
+            (
+                "SVG",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+            ),
+            (
+                "XML",
+                b"<?xml version=\"1.0\"?><x:script xmlns:x=\"http://www.w3.org/1999/xhtml\"/>",
+            ),
+            (
+                "XHTML",
+                b"<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"/>",
+            ),
         ] {
             assert_eq!(sniff(bytes), None, "{what}");
         }
@@ -388,7 +496,11 @@ pub(crate) mod tests {
     fn empty_and_cut_short_files_are_nothing() {
         let exe = windows_exe();
         let mut samples = inline_samples();
-        samples.extend([("exe", exe.as_slice(), ""), ("elf", ELF_X86_64, ""), ("macho", MACHO_64, "")]);
+        samples.extend([
+            ("exe", exe.as_slice(), ""),
+            ("elf", ELF_X86_64, ""),
+            ("macho", MACHO_64, ""),
+        ]);
         for (name, bytes, _) in samples {
             for len in 0..3 {
                 assert_eq!(sniff(&bytes[..len]), None, "{name} cut to {len} bytes");
@@ -404,7 +516,10 @@ pub(crate) mod tests {
             ("FLAC without its last letter", b"fLa"),
             ("%PDF without the dash", b"%PDF"),
             ("ELF without its last letter", b"\x7fEL"),
-            ("a universal binary cut before its count", &MACHO_UNIVERSAL[..6]),
+            (
+                "a universal binary cut before its count",
+                &MACHO_UNIVERSAL[..6],
+            ),
             ("a DOS header cut before e_lfanew", &exe[..0x3c]),
             ("a DOS header cut inside PE", &exe[..0x82]),
         ] {
@@ -416,13 +531,41 @@ pub(crate) mod tests {
     fn a_name_that_claims_another_kind_is_flagged() {
         let exe = windows_exe();
         for (name, bytes, warning) in [
-            ("invoice.pdf", PNG_1X1, Some("This file's name says .pdf, but it is a PNG image.")),
-            ("Invoice.PDF", PNG_1X1, Some("This file's name says .PDF, but it is a PNG image.")),
-            ("photo.jpg", PNG_1X1, Some("This file's name says .jpg, but it is a PNG image.")),
-            ("song.mp3", ELF_X86_64, Some("This file's name says .mp3, but it is a Linux program.")),
-            ("notes.txt", exe.as_slice(), Some("This file's name says .txt, but it is a Windows program.")),
-            ("report.docx", MACHO_64, Some("This file's name says .docx, but it is a macOS program.")),
-            ("clip.webm", MP4_ISOM, Some("This file's name says .webm, but it is an MP4 video.")),
+            (
+                "invoice.pdf",
+                PNG_1X1,
+                Some("This file's name says .pdf, but it is a PNG image."),
+            ),
+            (
+                "Invoice.PDF",
+                PNG_1X1,
+                Some("This file's name says .PDF, but it is a PNG image."),
+            ),
+            (
+                "photo.jpg",
+                PNG_1X1,
+                Some("This file's name says .jpg, but it is a PNG image."),
+            ),
+            (
+                "song.mp3",
+                ELF_X86_64,
+                Some("This file's name says .mp3, but it is a Linux program."),
+            ),
+            (
+                "notes.txt",
+                exe.as_slice(),
+                Some("This file's name says .txt, but it is a Windows program."),
+            ),
+            (
+                "report.docx",
+                MACHO_64,
+                Some("This file's name says .docx, but it is a macOS program."),
+            ),
+            (
+                "clip.webm",
+                MP4_ISOM,
+                Some("This file's name says .webm, but it is an MP4 video."),
+            ),
             ("setup.exe", exe.as_slice(), None),
             ("pixel.png", PNG_1X1, None),
             ("photo.JPEG", JPEG_JFIF, None),
