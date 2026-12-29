@@ -3,6 +3,8 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: '.',
   testMatch: '*.spec.ts',
+  // The axe scans run once, in their own project
+  testIgnore: 'a11y.spec.ts',
   timeout: 30_000,
   retries: 0,
   forbidOnly: !!process.env.CI,
@@ -32,5 +34,6 @@ export default defineConfig({
     { name: 'firefox', use: { browserName: 'firefox' } },
     { name: 'webkit', use: { browserName: 'webkit' } },
     { name: 'mobile-chromium', use: { ...devices['Pixel 7'] } },
+    { name: 'a11y', testMatch: 'a11y.spec.ts', testIgnore: [], use: { browserName: 'chromium' } },
   ],
 });
