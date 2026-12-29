@@ -4,7 +4,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 
 test.describe('paste and multi-file upload', () => {
-  test('uploads two files and shows a card for each', async ({ page }) => {
+  test('uploads two files as separate links and shows a card for each', async ({ page }) => {
     await page.goto('/');
 
     const dir = mkdtempSync(join(tmpdir(), 'e2e-'));
@@ -16,6 +16,7 @@ test.describe('paste and multi-file upload', () => {
     await page.locator('#file').setInputFiles([first, second]);
     await expect(page.locator('#drop-zone span')).toHaveText('2 files selected');
     await expect(page.locator('#filename')).toBeDisabled();
+    await page.getByLabel('One link for all files').uncheck();
 
     await page.click('button[type="submit"]');
     await expect(page.locator('[data-result] h3')).toHaveText('Uploaded');

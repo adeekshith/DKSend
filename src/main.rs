@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+mod archive;
 mod highlight;
 mod media;
 use media::{FileKind, Preview};
@@ -139,11 +140,12 @@ impl RateLimiter {
         })
     }
 
-    fn allow(&self, key: &str) -> bool {
-        self.allow_at(key, Instant::now())
+    // Ok, or how long until the key's bucket has a request to spare
+    fn acquire(&self, key: &str) -> Result<(), Duration> {
+        self.acquire_at(key, Instant::now())
     }
 
-    fn allow_at(&self, key: &str, now: Instant) -> bool {
+    fn acquire_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
         let mut buckets = self.buckets.lock().unwrap_or_else(|err| err.into_inner());
         if buckets.len() > 10_000 {
             // A fully refilled bucket behaves like a fresh one, so it can go
@@ -163,11 +165,18 @@ impl RateLimiter {
         bucket.last = now;
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
-            true
+            Ok(())
         } else {
-            false
+            Err(Duration::from_secs_f64(
+                (1.0 - bucket.tokens) / self.refill_per_sec,
+            ))
         }
     }
+}
+
+// How long `key` must wait, if the limiter is on and its bucket is empty
+fn throttled(limiter: &Option<RateLimiter>, key: &str) -> Option<Duration> {
+    limiter.as_ref()?.acquire(key).err()
 }
 
 // A TRUSTED_PROXIES entry: an address and prefix length (a bare IP is a /32 or /128)
@@ -303,6 +312,46 @@ impl FileInfo {
     }
 }
 
+// A collection's metadata: GET /{code} sends it to JSON clients, with its
+// files, and the reply to POST /collections embeds it
+#[derive(Debug, Serialize)]
+struct CollectionInfo {
+    code: String,
+    page_url: String,
+    zip_url: String,
+    expires_at: String,
+    expires_in_seconds: i64,
+}
+
+impl CollectionInfo {
+    fn new(record: &CollectionRecord, base_url: &str, now: DateTime<Utc>) -> CollectionInfo {
+        CollectionInfo {
+            code: record.code.clone(),
+            page_url: format!("{base_url}/{}", record.code),
+            zip_url: format!("{base_url}/zip/{}", record.code),
+            expires_at: record.expires_at.to_rfc3339(),
+            expires_in_seconds: (record.expires_at - now).num_seconds(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CollectionCreated {
+    success: bool,
+    #[serde(flatten)]
+    collection: CollectionInfo,
+    delete_token: String,
+    delete_url: String,
+    warning: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CollectionListing {
+    #[serde(flatten)]
+    collection: CollectionInfo,
+    files: Vec<FileInfo>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct UploadResponse {
     success: bool,
@@ -331,6 +380,12 @@ struct UploadQuery {
     name: Option<String>,
     format: Option<String>,
     output: Option<String>,
+    collection: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CollectionQuery {
+    expires: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -344,9 +399,48 @@ struct UploadRecord {
     original_filename: String,
     size_bytes: u64,
     sha256_hex: String,
+    crc32: Option<u32>,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
     delete_token: String,
+    collection: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CollectionRecord {
+    code: String,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    delete_token: String,
+}
+
+// What a share code names: one file, or a collection of them
+enum Shared {
+    File(UploadRecord),
+    Collection(CollectionRecord),
+}
+
+impl Shared {
+    fn expires_at(&self) -> DateTime<Utc> {
+        match self {
+            Shared::File(record) => record.expires_at,
+            Shared::Collection(collection) => collection.expires_at,
+        }
+    }
+
+    fn delete_token(&self) -> &str {
+        match self {
+            Shared::File(record) => &record.delete_token,
+            Shared::Collection(collection) => &collection.delete_token,
+        }
+    }
+
+    fn gone_message(&self) -> &'static str {
+        match self {
+            Shared::File(_) => "This file does not exist or is no longer available.",
+            Shared::Collection(_) => "These files are no longer available.",
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -367,7 +461,7 @@ struct AdminForm {
 enum DeleteOutcome {
     NotFound,
     Forbidden,
-    Deleted,
+    Deleted(Shared),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,6 +610,11 @@ fn build_router(state: AppState) -> Router {
         .nest_service("/static", static_service)
         .route("/raw/{code}", get(raw_download_code))
         .route("/raw/{code}/{filename}", get(raw_download_named))
+        .route("/zip/{code}", get(collection_zip))
+        .route(
+            "/collections",
+            post(create_collection).put(upload_handler_at_fixed_path),
+        )
         .route("/openapi.json", get(openapi_spec))
         .route("/admin", get(admin_page).post(admin_list_action))
         .route("/admin/delete/{code}", post(admin_delete_action))
@@ -712,6 +811,115 @@ async fn upload_handler_named(
     handle_upload(state, client_addr, headers, params, body).await
 }
 
+// The checks every upload and new collection pass first: the per-IP upload
+// rate, then the server's upload token
+fn refuse_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    client: &str,
+    mode: UploadResponseMode,
+    event: &str,
+) -> Option<Response> {
+    if let Some(wait) = throttled(&state.upload_limiter, client) {
+        log_access(&state.config, event, &[("ip", client), ("status", "429")]);
+        return Some(rate_limited(
+            upload_error(
+                mode,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many requests. Try again shortly.",
+            ),
+            wait,
+        ));
+    }
+    if !upload_authorized(headers, &state.config) {
+        log_access(&state.config, event, &[("ip", client), ("status", "401")]);
+        return Some(upload_error(
+            mode,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "This server requires an upload token. Send 'X-Upload-Token: <token>' or 'Authorization: Bearer <token>'.",
+        ));
+    }
+    None
+}
+
+const EXPIRY_FORMAT: &str = "Expiry must be in the format <number><unit>, e.g. 30m, 1h, 2d.";
+
+// The lifetime ?expires= asks for, clamped to the server's bounds with a
+// warning saying so; None when it does not parse
+fn requested_lifetime(
+    expires: Option<&str>,
+    config: &AppConfig,
+) -> Option<(Duration, Option<String>)> {
+    match expires {
+        None => Some((config.default_expiry, None)),
+        Some(value) => parse_duration(value)
+            .ok()
+            .map(|duration| clamp_expiry(duration, config)),
+    }
+}
+
+fn expires_after(now: DateTime<Utc>, lifetime: Duration) -> DateTime<Utc> {
+    now + ChronoDuration::from_std(lifetime).unwrap_or_else(|_| ChronoDuration::seconds(0))
+}
+
+fn delete_url(base_url: &str, code: &str, token: &str) -> String {
+    format!("{base_url}/delete/{code}?token={token}")
+}
+
+fn with_location(mut response: Response, url: &str) -> Response {
+    if let Ok(location) = header::HeaderValue::from_str(url) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    response
+}
+
+// The header that proves an upload may join a collection: the collection's
+// delete token, which only its creator holds. A header keeps it out of URLs
+// and proxy logs; it could not be Authorization, which carries UPLOAD_TOKEN.
+const COLLECTION_TOKEN: &str = "x-collection-token";
+
+async fn joinable_collection(
+    state: &AppState,
+    code: &str,
+    headers: &HeaderMap,
+) -> Result<CollectionRecord, (StatusCode, &'static str, &'static str)> {
+    let collection = match fetch_collection(&state.pool, code).await {
+        Ok(Some(collection)) => collection,
+        Ok(None) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "No collection has this code.",
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SERVER_ERROR",
+                "Could not load the collection.",
+            ));
+        }
+    };
+    let token = headers
+        .get(COLLECTION_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .trim();
+    if !delete_token_matches(token, &collection.delete_token) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "Send the collection's delete_token as X-Collection-Token to add files to it.",
+        ));
+    }
+    if collection.expires_at <= Utc::now() {
+        return Err((StatusCode::GONE, "EXPIRED", "This collection has expired."));
+    }
+    Ok(collection)
+}
+
 async fn handle_upload(
     state: AppState,
     client_addr: Option<SocketAddr>,
@@ -726,35 +934,25 @@ async fn handle_upload(
         &state.config.trusted_proxies,
     );
 
-    if let Some(limiter) = &state.upload_limiter
-        && !limiter.allow(&client)
-    {
-        log_access(
-            &state.config,
-            "upload",
-            &[("ip", &client), ("status", "429")],
-        );
-        return rate_limited(upload_error(
-            response_mode,
-            StatusCode::TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "Too many requests. Try again shortly.",
-        ));
+    if let Some(refused) = refuse_upload(&state, &headers, &client, response_mode, "upload") {
+        return refused;
     }
 
-    if !upload_authorized(&headers, &state.config) {
-        log_access(
-            &state.config,
-            "upload",
-            &[("ip", &client), ("status", "401")],
-        );
-        return upload_error(
-            response_mode,
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "This server requires an upload token. Send 'X-Upload-Token: <token>' or 'Authorization: Bearer <token>'.",
-        );
-    }
+    // Checked before the body is read, so a refused file costs no bandwidth
+    let collection = match params.collection.as_deref().filter(|code| !code.is_empty()) {
+        None => None,
+        Some(code) => match joinable_collection(&state, code, &headers).await {
+            Ok(collection) => Some(collection),
+            Err((status, code, message)) => {
+                log_access(
+                    &state.config,
+                    "upload",
+                    &[("ip", &client), ("status", status.as_str())],
+                );
+                return upload_error(response_mode, status, code, message);
+            }
+        },
+    };
 
     // Piped uploads (`curl -T -`) arrive chunked with no Content-Length; for
     // those the size, storage, and empty checks run while streaming instead.
@@ -822,19 +1020,21 @@ async fn handle_upload(
 
     let filename = clean_filename(params.name.as_deref().unwrap_or_default());
 
-    let (expiry, warning) = match params.expires.as_deref() {
-        Some(value) => match parse_duration(value) {
-            Ok(duration) => clamp_expiry(duration, &state.config),
-            Err(_) => {
+    // A file in a collection lives exactly as long as the collection, so
+    // ?expires= is not read for it
+    let (lifetime, warning) = match &collection {
+        Some(_) => (Duration::ZERO, None),
+        None => match requested_lifetime(params.expires.as_deref(), &state.config) {
+            Some(requested) => requested,
+            None => {
                 return upload_error(
                     response_mode,
                     StatusCode::BAD_REQUEST,
                     "EXPIRY_INVALID",
-                    "Expiry must be in the format <number><unit>, e.g. 30m, 1h, 2d.",
+                    EXPIRY_FORMAT,
                 );
             }
         },
-        None => (state.config.default_expiry, None),
     };
 
     let code = match generate_code(&state.pool, &state.config).await {
@@ -864,6 +1064,7 @@ async fn handle_upload(
 
     let mut size_written: u64 = 0;
     let mut hasher = Sha256::new();
+    let mut crc = crc32fast::Hasher::new();
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
@@ -902,6 +1103,7 @@ async fn handle_upload(
             );
         }
         hasher.update(&chunk);
+        crc.update(&chunk);
     }
     // tokio's File reports a write error on the next call, so the last
     // chunk's error (e.g. a full disk) only surfaces here.
@@ -932,64 +1134,85 @@ async fn handle_upload(
         let _ = write!(sha256_hex, "{byte:02x}");
     }
     let now = Utc::now();
-    let expires_at =
-        now + ChronoDuration::from_std(expiry).unwrap_or_else(|_| ChronoDuration::seconds(0));
+    let expires_at = match &collection {
+        Some(collection) => collection.expires_at,
+        None => expires_after(now, lifetime),
+    };
     // Still written so the schema and older binaries stay valid; this binary
     // derives the path instead (see upload_file_path).
     let stored_path = file_path.to_string_lossy().to_string();
-    let delete_token = generate_delete_token();
-
-    if sqlx::query(
-        "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&code)
-    .bind(&filename)
-    .bind(&stored_path)
-    .bind(size_written as i64)
-    .bind(&sha256_hex)
-    .bind(now.to_rfc3339())
-    .bind(expires_at.to_rfc3339())
-    .bind(&delete_token)
-    .execute(&state.pool)
-    .await
-    .is_err()
-    {
-        let _ = fs::remove_file(&file_path).await;
-        return upload_error(
-            response_mode,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB_WRITE_FAILED",
-            "Could not store upload metadata.",
-        );
-    }
-
-    log_access(
-        &state.config,
-        "upload",
-        &[
-            ("ip", &client),
-            ("status", "201"),
-            ("code", &code),
-            ("size", &size_written.to_string()),
-            ("file", &filename),
-        ],
-    );
-
-    let base_url = resolve_base_url(&state.config, &headers);
-    let delete_url = format!("{base_url}/delete/{code}?token={delete_token}");
     let record = UploadRecord {
         code,
         original_filename: filename,
         size_bytes: size_written,
         sha256_hex,
+        crc32: Some(crc.finalize()),
         created_at: now,
         expires_at,
-        delete_token,
+        delete_token: generate_delete_token(),
+        collection: collection.map(|collection| collection.code),
     };
+
+    // One statement, so a collection deleted or expired while the file
+    // streamed in refuses it rather than gaining a member nobody can list
+    let inserted = sqlx::query(
+        "INSERT INTO uploads (code, original_filename, stored_path, size_bytes, sha256_hex, crc32, created_at, expires_at, delete_token, collection) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 \
+         WHERE ?10 IS NULL OR EXISTS (SELECT 1 FROM collections WHERE code = ?10 AND expires_at > ?7)",
+    )
+    .bind(&record.code)
+    .bind(&record.original_filename)
+    .bind(&stored_path)
+    .bind(size_written as i64)
+    .bind(&record.sha256_hex)
+    .bind(record.crc32.map(i64::from))
+    .bind(now.to_rfc3339())
+    .bind(expires_at.to_rfc3339())
+    .bind(&record.delete_token)
+    .bind(&record.collection)
+    .execute(&state.pool)
+    .await;
+    match inserted {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&file_path).await;
+            return upload_error(
+                response_mode,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "The collection was deleted or expired while this file uploaded.",
+            );
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&file_path).await;
+            return upload_error(
+                response_mode,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DB_WRITE_FAILED",
+                "Could not store upload metadata.",
+            );
+        }
+    }
+
+    let size = size_written.to_string();
+    let mut fields = vec![
+        ("ip", client.as_str()),
+        ("status", "201"),
+        ("code", record.code.as_str()),
+        ("size", size.as_str()),
+        ("file", record.original_filename.as_str()),
+    ];
+    if let Some(collection) = &record.collection {
+        fields.push(("collection", collection));
+    }
+    log_access(&state.config, "upload", &fields);
+
+    let base_url = resolve_base_url(&state.config, &headers);
+    let delete_url = delete_url(&base_url, &record.code, &record.delete_token);
     let file = FileInfo::new(&record, &base_url, now);
     let download_page_url = file.download_page_url.clone();
 
-    let mut response = match response_mode {
+    let response = match response_mode {
         UploadResponseMode::Json => json_response(
             StatusCode::CREATED,
             &UploadResponse {
@@ -1009,10 +1232,85 @@ async fn handle_upload(
         )
             .into_response(),
     };
-    if let Ok(location) = header::HeaderValue::from_str(&download_page_url) {
-        response.headers_mut().insert(header::LOCATION, location);
+    with_location(response, &download_page_url)
+}
+
+// A collection starts empty; files join it with PUT ?collection=<code> and
+// its delete token as X-Collection-Token. Creating one counts as an upload
+// for the rate limit and needs the upload token like one.
+async fn create_collection(
+    State(state): State<AppState>,
+    ClientAddr(client_addr): ClientAddr,
+    headers: HeaderMap,
+    Query(params): Query<CollectionQuery>,
+) -> Response {
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
+    let json = UploadResponseMode::Json;
+    if let Some(refused) = refuse_upload(&state, &headers, &client, json, "collection") {
+        return refused;
     }
-    response
+    let Some((lifetime, warning)) = requested_lifetime(params.expires.as_deref(), &state.config)
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "EXPIRY_INVALID", EXPIRY_FORMAT);
+    };
+    let code = match generate_code(&state.pool, &state.config).await {
+        Ok(code) => code,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CODE_GENERATION_FAILED",
+                "Could not allocate a share code. Please retry.",
+            );
+        }
+    };
+    let now = Utc::now();
+    let collection = CollectionRecord {
+        code,
+        created_at: now,
+        expires_at: expires_after(now, lifetime),
+        delete_token: generate_delete_token(),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO collections (code, created_at, expires_at, delete_token) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&collection.code)
+    .bind(collection.created_at.to_rfc3339())
+    .bind(collection.expires_at.to_rfc3339())
+    .bind(&collection.delete_token)
+    .execute(&state.pool)
+    .await;
+    if inserted.is_err() {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DB_WRITE_FAILED",
+            "Could not store the collection.",
+        );
+    }
+    log_access(
+        &state.config,
+        "collection",
+        &[
+            ("ip", &client),
+            ("status", "201"),
+            ("code", &collection.code),
+        ],
+    );
+
+    let base_url = resolve_base_url(&state.config, &headers);
+    let info = CollectionInfo::new(&collection, &base_url, now);
+    let page_url = info.page_url.clone();
+    let created = CollectionCreated {
+        success: true,
+        collection: info,
+        delete_url: delete_url(&base_url, &collection.code, &collection.delete_token),
+        delete_token: collection.delete_token,
+        warning,
+    };
+    with_location(json_response(StatusCode::CREATED, &created), &page_url)
 }
 
 // Fixed top-level paths shadow /{code}, whose PUT uploads under the path's
@@ -1213,21 +1511,22 @@ async fn download_page(
     let json = prefers_json(&headers);
     let html = |status, message: &str| html_error(status, message, &state.config);
 
-    if let Some(limiter) = &state.lookup_limiter
-        && !limiter.allow(&client)
-    {
+    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
         log_access(&state.config, "page", &[("ip", &client), ("status", "429")]);
-        return rate_limited(negotiated_error(
-            json,
-            StatusCode::TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "Too many requests. Try again shortly.",
-            html,
-        ));
+        return rate_limited(
+            negotiated_error(
+                json,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many requests. Try again shortly.",
+                html,
+            ),
+            wait,
+        );
     }
 
-    let record = match fetch_upload(&state.pool, &code).await {
-        Ok(Some(record)) => record,
+    let shared = match fetch_shared(&state.pool, &code).await {
+        Ok(Some(shared)) => shared,
         Ok(None) => {
             log_access(
                 &state.config,
@@ -1253,7 +1552,7 @@ async fn download_page(
         }
     };
 
-    if record.expires_at <= Utc::now() {
+    if shared.expires_at() <= Utc::now() {
         log_access(
             &state.config,
             "page",
@@ -1263,12 +1562,26 @@ async fn download_page(
             json,
             StatusCode::GONE,
             "EXPIRED",
-            "This file does not exist or is no longer available.",
+            shared.gone_message(),
             html,
         );
     }
 
     let base_url = resolve_base_url(&state.config, &headers);
+    let record = match shared {
+        Shared::File(record) => record,
+        Shared::Collection(collection) => {
+            return collection_page(
+                &state,
+                &client,
+                json,
+                collection,
+                filename.is_some(),
+                &base_url,
+            )
+            .await;
+        }
+    };
     // The filename in the URL is cosmetic, so JSON clients get no redirect
     if json {
         log_access(
@@ -1322,6 +1635,178 @@ async fn download_page(
     .into_response()
 }
 
+// A collection's page lives at /{code}: there is no filename to canonicalize
+async fn collection_page(
+    state: &AppState,
+    client: &str,
+    json: bool,
+    collection: CollectionRecord,
+    named: bool,
+    base_url: &str,
+) -> Response {
+    let files = match fetch_collection_files(&state.pool, &collection.code).await {
+        Ok(files) => files,
+        Err(_) => {
+            return negotiated_error(
+                json,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SERVER_ERROR",
+                "Something went wrong while loading these files.",
+                |status, message| html_error(status, message, &state.config),
+            );
+        }
+    };
+    if !json && named {
+        return Redirect::temporary(&format!("{base_url}/{}", collection.code)).into_response();
+    }
+    log_access(
+        &state.config,
+        "page",
+        &[
+            ("ip", client),
+            ("status", "200"),
+            ("code", &collection.code),
+        ],
+    );
+    if json {
+        let now = Utc::now();
+        let listing = CollectionListing {
+            collection: CollectionInfo::new(&collection, base_url, now),
+            files: files
+                .iter()
+                .map(|file| FileInfo::new(file, base_url, now))
+                .collect(),
+        };
+        return json_response(StatusCode::OK, &listing);
+    }
+    let mut kinds = Vec::with_capacity(files.len());
+    for file in &files {
+        let head = read_prefix(
+            &upload_file_path(&state.config, &file.code),
+            media::SNIFF_LEN,
+        )
+        .await;
+        kinds.push(head.ok().as_deref().and_then(media::sniff));
+    }
+    Html(render_collection_page(
+        &collection,
+        &files,
+        &kinds,
+        base_url,
+        &state.config,
+    ))
+    .into_response()
+}
+
+// Download all: one lookup for the whole archive, however many files
+async fn collection_zip(
+    State(state): State<AppState>,
+    ClientAddr(client_addr): ClientAddr,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> Response {
+    let client = client_ip(
+        &headers,
+        client_addr.as_ref(),
+        &state.config.trusted_proxies,
+    );
+    let json = prefers_json(&headers);
+    let log = |status: &str| {
+        log_access(
+            &state.config,
+            "zip",
+            &[("ip", &client), ("status", status), ("code", &code)],
+        );
+    };
+    let server_error = || {
+        negotiated_error(
+            json,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SERVER_ERROR",
+            "Server error.",
+            plain_error,
+        )
+    };
+
+    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
+        log("429");
+        return rate_limited(
+            negotiated_error(
+                json,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many requests. Try again shortly.",
+                plain_error,
+            ),
+            wait,
+        );
+    }
+
+    let collection = match fetch_collection(&state.pool, &code).await {
+        Ok(Some(collection)) => collection,
+        Ok(None) => {
+            log("404");
+            return negotiated_error(
+                json,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Not found.",
+                plain_error,
+            );
+        }
+        Err(_) => return server_error(),
+    };
+    if collection.expires_at <= Utc::now() {
+        log("410");
+        return negotiated_error(
+            json,
+            StatusCode::GONE,
+            "EXPIRED",
+            "These files are no longer available.",
+            plain_error,
+        );
+    }
+    let Some(archive) = fetch_collection_files(&state.pool, &code)
+        .await
+        .ok()
+        .and_then(|files| collection_archive(&state.config, files))
+    else {
+        return server_error();
+    };
+
+    log("200");
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CONTENT_LENGTH, archive.len())
+        .header(
+            header::CONTENT_DISPOSITION,
+            content_disposition("attachment", &format!("{code}.zip")),
+        )
+        .header(header::CACHE_CONTROL, "private, max-age=0")
+        .body(Body::from_stream(archive.into_stream()));
+    response.unwrap_or_else(|_| server_error())
+}
+
+// None if a member lacks a CRC-32, which only uploads from before collections
+// existed do, and they never join one
+fn collection_archive(config: &AppConfig, files: Vec<UploadRecord>) -> Option<archive::Archive> {
+    let names = archive::entry_names(files.iter().map(|file| file.original_filename.as_str()));
+    let entries = files
+        .into_iter()
+        .zip(names)
+        .map(|(file, name)| {
+            Some(archive::Entry {
+                name,
+                path: upload_file_path(config, &file.code),
+                size: file.size_bytes,
+                crc32: file.crc32?,
+                modified: file.created_at,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(archive::Archive::new(entries))
+}
+
 async fn raw_download_code(
     State(state): State<AppState>,
     ClientAddr(client_addr): ClientAddr,
@@ -1373,21 +1858,22 @@ async fn raw_download(
         )
     };
 
-    if let Some(limiter) = &state.lookup_limiter
-        && !limiter.allow(&client)
-    {
+    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
         log_access(
             &state.config,
             "download",
             &[("ip", &client), ("status", "429")],
         );
-        return rate_limited(negotiated_error(
-            json,
-            StatusCode::TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "Too many requests. Try again shortly.",
-            plain_error,
-        ));
+        return rate_limited(
+            negotiated_error(
+                json,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many requests. Try again shortly.",
+                plain_error,
+            ),
+            wait,
+        );
     }
 
     let record = match fetch_upload(&state.pool, &code).await {
@@ -1683,7 +2169,7 @@ fn generate_delete_token() -> String {
 // Removes the upload unconditionally — callers are responsible for
 // authorization (per-file token or admin token).
 async fn delete_record(state: &AppState, record: &UploadRecord) -> Result<(), anyhow::Error> {
-    // DB row first, then the file — same order and reasoning as cleanup_loop
+    // DB row first, then the file — same order and reasoning as the cleanup sweep
     sqlx::query("DELETE FROM uploads WHERE code = ?")
         .bind(&record.code)
         .execute(&state.pool)
@@ -1692,25 +2178,54 @@ async fn delete_record(state: &AppState, record: &UploadRecord) -> Result<(), an
     Ok(())
 }
 
+// Removes a collection and every file in it, unconditionally like
+// delete_record. The collection's row goes first, so an upload still joining
+// it is refused by its insert (see handle_upload) instead of left behind.
+async fn delete_collection(state: &AppState, code: &str) -> Result<(), anyhow::Error> {
+    sqlx::query("DELETE FROM collections WHERE code = ?")
+        .bind(code)
+        .execute(&state.pool)
+        .await?;
+    let files =
+        sqlx::query_scalar::<_, String>("DELETE FROM uploads WHERE collection = ? RETURNING code")
+            .bind(code)
+            .fetch_all(&state.pool)
+            .await?;
+    remove_stored_files(state, &files).await;
+    Ok(())
+}
+
+async fn remove_stored_files(state: &AppState, codes: &[String]) {
+    for code in codes {
+        if let Err(err) = fs::remove_file(upload_file_path(&state.config, code)).await {
+            eprintln!("failed to remove the stored file of {code}: {err}");
+        }
+    }
+}
+
+// Rows from before the delete-token migration store an empty token and must
+// stay undeletable; without the emptiness check an empty token would match.
+// The admin page may still delete legacy rows; the public API must not.
+fn delete_token_matches(provided: &str, stored: &str) -> bool {
+    !stored.is_empty() && constant_time_eq(provided.as_bytes(), stored.as_bytes())
+}
+
 async fn perform_delete(
     state: &AppState,
     code: &str,
     token: &str,
 ) -> Result<DeleteOutcome, anyhow::Error> {
-    let Some(record) = fetch_upload(&state.pool, code).await? else {
+    let Some(shared) = fetch_shared(&state.pool, code).await? else {
         return Ok(DeleteOutcome::NotFound);
     };
-    // Rows from before the delete-token migration store an empty token and
-    // must stay undeletable; without this check an empty token would match.
-    // This guard belongs here, not in delete_record: the admin page may
-    // delete legacy rows, the public API must not.
-    if record.delete_token.is_empty()
-        || !constant_time_eq(token.as_bytes(), record.delete_token.as_bytes())
-    {
+    if !delete_token_matches(token, shared.delete_token()) {
         return Ok(DeleteOutcome::Forbidden);
     }
-    delete_record(state, &record).await?;
-    Ok(DeleteOutcome::Deleted)
+    match &shared {
+        Shared::File(record) => delete_record(state, record).await?,
+        Shared::Collection(collection) => delete_collection(state, &collection.code).await?,
+    }
+    Ok(DeleteOutcome::Deleted(shared))
 }
 
 // ?token=, or else an Authorization: Bearer header, which keeps the token out
@@ -1730,7 +2245,7 @@ fn delete_outcome_parts(
     outcome: &Result<DeleteOutcome, anyhow::Error>,
 ) -> (&'static str, &'static str) {
     match outcome {
-        Ok(DeleteOutcome::Deleted) => ("200", "deleted"),
+        Ok(DeleteOutcome::Deleted(_)) => ("200", "deleted"),
         Ok(DeleteOutcome::NotFound) => ("404", "not_found"),
         Ok(DeleteOutcome::Forbidden) => ("403", "forbidden"),
         Err(_) => ("500", "error"),
@@ -1762,7 +2277,7 @@ async fn delete_api(
         ],
     );
     match outcome {
-        Ok(DeleteOutcome::Deleted) => json_response(
+        Ok(DeleteOutcome::Deleted(_)) => json_response(
             StatusCode::OK,
             &serde_json::json!({ "success": true, "code": code }),
         ),
@@ -1788,8 +2303,8 @@ async fn delete_confirm_page(
     Query(params): Query<DeleteQuery>,
 ) -> Response {
     let token = params.token.unwrap_or_default();
-    let record = match fetch_upload(&state.pool, &code).await {
-        Ok(Some(record)) => record,
+    let shared = match fetch_shared(&state.pool, &code).await {
+        Ok(Some(shared)) => shared,
         Ok(None) => {
             return html_error(
                 StatusCode::NOT_FOUND,
@@ -1807,12 +2322,25 @@ async fn delete_confirm_page(
     };
     // Validate before rendering; the page never deletes on GET so link
     // prefetchers cannot remove files.
-    if record.delete_token.is_empty()
-        || !constant_time_eq(token.as_bytes(), record.delete_token.as_bytes())
-    {
+    if !delete_token_matches(&token, shared.delete_token()) {
         return html_error(StatusCode::FORBIDDEN, "Invalid delete link.", &state.config);
     }
-    Html(render_delete_page(&record, &state.config)).into_response()
+    let page = match shared {
+        Shared::File(record) => render_delete_page(&record, &state.config),
+        Shared::Collection(collection) => {
+            match fetch_collection_files(&state.pool, &collection.code).await {
+                Ok(files) => render_collection_delete_page(&collection, &files, &state.config),
+                Err(_) => {
+                    return html_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Something went wrong while loading these files.",
+                        &state.config,
+                    );
+                }
+            }
+        }
+    };
+    Html(page).into_response()
 }
 
 async fn delete_form_action(
@@ -1840,7 +2368,12 @@ async fn delete_form_action(
         ],
     );
     match outcome {
-        Ok(DeleteOutcome::Deleted) => html_error(StatusCode::OK, "File deleted.", &state.config),
+        Ok(DeleteOutcome::Deleted(Shared::File(_))) => {
+            html_error(StatusCode::OK, "File deleted.", &state.config)
+        }
+        Ok(DeleteOutcome::Deleted(Shared::Collection(_))) => {
+            html_error(StatusCode::OK, "All files deleted.", &state.config)
+        }
         Ok(DeleteOutcome::NotFound) => html_error(
             StatusCode::NOT_FOUND,
             "This file does not exist or was already deleted.",
@@ -1902,19 +2435,20 @@ async fn admin_list_action(
         client_addr.as_ref(),
         &state.config.trusted_proxies,
     );
-    if let Some(limiter) = &state.lookup_limiter
-        && !limiter.allow(&client)
-    {
+    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
         log_access(
             &state.config,
             "admin",
             &[("ip", &client), ("status", "429")],
         );
-        return rate_limited(html_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many requests. Try again shortly.",
-            &state.config,
-        ));
+        return rate_limited(
+            html_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Try again shortly.",
+                &state.config,
+            ),
+            wait,
+        );
     }
     if !admin_token_valid(&state.config, &form.token) {
         log_access(
@@ -1947,19 +2481,20 @@ async fn admin_delete_action(
         client_addr.as_ref(),
         &state.config.trusted_proxies,
     );
-    if let Some(limiter) = &state.lookup_limiter
-        && !limiter.allow(&client)
-    {
+    if let Some(wait) = throttled(&state.lookup_limiter, &client) {
         log_access(
             &state.config,
             "admin_delete",
             &[("ip", &client), ("status", "429"), ("code", &code)],
         );
-        return rate_limited(html_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many requests. Try again shortly.",
-            &state.config,
-        ));
+        return rate_limited(
+            html_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Try again shortly.",
+                &state.config,
+            ),
+            wait,
+        );
     }
     if !admin_token_valid(&state.config, &form.token) {
         log_access(
@@ -2043,8 +2578,8 @@ fn upload_file_path(config: &AppConfig, code: &str) -> PathBuf {
     config.data_dir.join("files").join(code)
 }
 
-const UPLOAD_COLUMNS: &str =
-    "code, original_filename, size_bytes, sha256_hex, created_at, expires_at, delete_token";
+const UPLOAD_COLUMNS: &str = "code, original_filename, size_bytes, sha256_hex, crc32, created_at, expires_at, \
+     delete_token, collection";
 
 fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow::Error> {
     let created_at: String = row.try_get("created_at")?;
@@ -2055,9 +2590,13 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadRecord, anyhow
         original_filename: clean_filename(&row.try_get::<String, _>("original_filename")?),
         size_bytes: row.try_get::<i64, _>("size_bytes")? as u64,
         sha256_hex: row.try_get("sha256_hex")?,
+        crc32: row
+            .try_get::<Option<i64>, _>("crc32")?
+            .map(|crc| crc as u32),
         created_at: parse_datetime(&created_at)?,
         expires_at: parse_datetime(&expires_at)?,
         delete_token: row.try_get("delete_token")?,
+        collection: row.try_get("collection")?,
     })
 }
 
@@ -2079,6 +2618,48 @@ async fn fetch_upload(
     };
 
     Ok(Some(record_from_row(&row)?))
+}
+
+async fn fetch_collection(
+    pool: &Pool<Sqlite>,
+    code: &str,
+) -> Result<Option<CollectionRecord>, anyhow::Error> {
+    let row = sqlx::query(
+        "SELECT code, created_at, expires_at, delete_token FROM collections WHERE code = ?",
+    )
+    .bind(code)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(CollectionRecord {
+        code: row.try_get("code")?,
+        created_at: parse_datetime(&row.try_get::<String, _>("created_at")?)?,
+        expires_at: parse_datetime(&row.try_get::<String, _>("expires_at")?)?,
+        delete_token: row.try_get("delete_token")?,
+    }))
+}
+
+// In the order they joined
+async fn fetch_collection_files(
+    pool: &Pool<Sqlite>,
+    code: &str,
+) -> Result<Vec<UploadRecord>, anyhow::Error> {
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT {UPLOAD_COLUMNS} FROM uploads WHERE collection = ? ORDER BY created_at, code"
+    )))
+    .bind(code)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(record_from_row).collect()
+}
+
+async fn fetch_shared(pool: &Pool<Sqlite>, code: &str) -> Result<Option<Shared>, anyhow::Error> {
+    if let Some(record) = fetch_upload(pool, code).await? {
+        return Ok(Some(Shared::File(record)));
+    }
+    Ok(fetch_collection(pool, code).await?.map(Shared::Collection))
 }
 
 async fn fetch_active_uploads(pool: &Pool<Sqlite>) -> Result<Vec<UploadRecord>, anyhow::Error> {
@@ -2137,50 +2718,61 @@ async fn cleanup_loop(state: AppState, mut shutdown_rx: tokio::sync::watch::Rece
             _ = interval.tick() => {}
             _ = shutdown_rx.changed() => break,
         }
-        match sweep_orphans(&state).await {
-            Ok(0) => {}
-            Ok(count) => eprintln!("cleanup: removed {count} orphaned file(s)"),
-            Err(err) => eprintln!("cleanup: orphan sweep failed: {err}"),
-        }
-        let now = Utc::now().to_rfc3339();
-        let rows = match sqlx::query("SELECT code FROM uploads WHERE expires_at <= ?")
-            .bind(&now)
-            .fetch_all(&state.pool)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                eprintln!("cleanup: failed to query expired uploads: {err}");
-                continue;
-            }
-        };
-
-        if rows.is_empty() {
-            continue;
-        }
-
-        eprintln!("cleanup: removing {} expired upload(s)", rows.len());
-
-        // Delete DB records first — orphaned files on disk are less harmful
-        // than dangling DB records pointing to missing files.
-        if let Err(err) = sqlx::query("DELETE FROM uploads WHERE expires_at <= ?")
-            .bind(&now)
-            .execute(&state.pool)
-            .await
-        {
-            eprintln!("cleanup: failed to delete expired records: {err}");
-        }
-
-        for row in rows {
-            let code: String = match row.try_get("code") {
-                Ok(code) => code,
-                Err(_) => continue,
-            };
-            if let Err(err) = fs::remove_file(upload_file_path(&state.config, &code)).await {
-                eprintln!("cleanup: failed to remove file for {code}: {err}");
-            }
-        }
+        sweep(&state).await;
     }
+}
+
+async fn sweep(state: &AppState) {
+    match sweep_orphans(state).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("cleanup: removed {count} orphaned file(s)"),
+        Err(err) => eprintln!("cleanup: orphan sweep failed: {err}"),
+    }
+    match sweep_expired_uploads(state).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("cleanup: removed {count} expired upload(s)"),
+        Err(err) => eprintln!("cleanup: expired upload sweep failed: {err}"),
+    }
+    match sweep_collections(state).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("cleanup: removed {count} expired or empty collection(s)"),
+        Err(err) => eprintln!("cleanup: collection sweep failed: {err}"),
+    }
+}
+
+async fn sweep_expired_uploads(state: &AppState) -> Result<usize, anyhow::Error> {
+    // Records first: orphaned files on disk are less harmful than dangling
+    // records pointing to missing files, and sweep_orphans takes the former.
+    let codes =
+        sqlx::query_scalar::<_, String>("DELETE FROM uploads WHERE expires_at <= ? RETURNING code")
+            .bind(Utc::now().to_rfc3339())
+            .fetch_all(&state.pool)
+            .await?;
+    remove_stored_files(state, &codes).await;
+    Ok(codes.len())
+}
+
+// Long enough for the first file of a new collection to arrive: the web page
+// sends it at once, and an hour covers a MAX_FILE_SIZE upload on a slow link.
+const EMPTY_COLLECTION_GRACE: Duration = Duration::from_secs(60 * 60);
+
+// Expired collections, and empty ones past the grace: all their files were
+// deleted one by one, or none ever arrived
+async fn sweep_collections(state: &AppState) -> Result<usize, anyhow::Error> {
+    let now = Utc::now();
+    let created_before = now - ChronoDuration::from_std(EMPTY_COLLECTION_GRACE)?;
+    let codes = sqlx::query_scalar::<_, String>(
+        "SELECT code FROM collections WHERE expires_at <= ?1 \
+         OR (created_at <= ?2 AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.collection = collections.code))",
+    )
+    .bind(now.to_rfc3339())
+    .bind(created_before.to_rfc3339())
+    .fetch_all(&state.pool)
+    .await?;
+    for code in &codes {
+        delete_collection(state, code).await?;
+    }
+    Ok(codes.len())
 }
 
 fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -2225,10 +2817,12 @@ fn plain_error(status: StatusCode, message: &str) -> Response {
     (status, message.to_string()).into_response()
 }
 
-fn rate_limited(mut response: Response) -> Response {
+// Whole seconds, rounded up: a retry a fraction early would be refused again
+fn rate_limited(mut response: Response, wait: Duration) -> Response {
+    let seconds = wait.as_secs_f64().ceil().max(1.0) as u64;
     response
         .headers_mut()
-        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+        .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
     response
 }
 
@@ -2352,7 +2946,16 @@ fn duration_short(duration: Duration) -> String {
 }
 
 // Path segments with routing meaning must never be handed out as share codes
-const RESERVED_CODES: &[&str] = &["raw", "static", "healthz", "delete", "admin", "share"];
+const RESERVED_CODES: &[&str] = &[
+    "raw",
+    "static",
+    "healthz",
+    "delete",
+    "admin",
+    "share",
+    "zip",
+    "collections",
+];
 
 fn is_reserved_code(code: &str) -> bool {
     RESERVED_CODES.contains(&code)
@@ -2366,7 +2969,8 @@ async fn generate_code(pool: &Pool<Sqlite>, config: &AppConfig) -> Result<String
             if is_reserved_code(&code) {
                 continue;
             }
-            let exists = sqlx::query("SELECT 1 FROM uploads WHERE code = ?")
+            // Files and collections share one namespace: /{code} resolves either
+            let exists = sqlx::query("SELECT 1 FROM uploads WHERE code = ?1 UNION ALL SELECT 1 FROM collections WHERE code = ?1")
                 .bind(&code)
                 .fetch_optional(pool)
                 .await?
@@ -2607,6 +3211,7 @@ struct UploadTemplate {
 
 struct AdminRow {
     code: String,
+    collection: Option<String>,
     filename: String,
     size: String,
     created: String,
@@ -2629,10 +3234,12 @@ struct AdminTemplate {
 #[template(path = "delete.html")]
 struct DeleteTemplate {
     chrome: PageChrome,
-    filename: String,
+    // A filename, or a collection's "N files"
+    heading: String,
     size: String,
     code: String,
     token: String,
+    collection: bool,
 }
 
 #[derive(askama::Template)]
@@ -2651,6 +3258,29 @@ struct DownloadTemplate<'a> {
     kind_warning: Option<String>,
     media: Option<MediaPreview>,
     preview: Option<TextPreview<'a>>,
+}
+
+#[derive(askama::Template)]
+#[template(path = "collection.html")]
+struct CollectionTemplate {
+    chrome: PageChrome,
+    heading: String,
+    total_size: String,
+    created_at: String,
+    created_at_utc: String,
+    expires_in: String,
+    page_url: String,
+    zip_url: String,
+    tiles: Vec<Tile>,
+}
+
+// One file in a collection's grid. Paths, not URLs, as for MediaPreview.
+struct Tile {
+    name: String,
+    size: String,
+    page_path: String,
+    thumbnail: Option<String>,
+    kind: String,
 }
 
 // An upload the browser shows itself, from the inline variant of /raw. The
@@ -2741,6 +3371,7 @@ fn render_admin_list(config: &AppConfig, records: &[UploadRecord], token: &str) 
         .iter()
         .map(|record| AdminRow {
             code: record.code.clone(),
+            collection: record.collection.clone(),
             filename: record.original_filename.clone(),
             size: human_size(record.size_bytes),
             created: record.created_at.format("%Y-%m-%d %H:%M").to_string(),
@@ -2758,12 +3389,40 @@ fn render_admin_list(config: &AppConfig, records: &[UploadRecord], token: &str) 
 fn render_delete_page(record: &UploadRecord, config: &AppConfig) -> String {
     DeleteTemplate {
         chrome: PageChrome::new(config),
-        filename: record.original_filename.clone(),
+        heading: record.original_filename.clone(),
         size: human_size(record.size_bytes),
         code: record.code.clone(),
         token: record.delete_token.clone(),
+        collection: false,
     }
     .render_page()
+}
+
+fn render_collection_delete_page(
+    collection: &CollectionRecord,
+    files: &[UploadRecord],
+    config: &AppConfig,
+) -> String {
+    DeleteTemplate {
+        chrome: PageChrome::new(config),
+        heading: files_label(files.len()),
+        size: human_size(total_size(files)),
+        code: collection.code.clone(),
+        token: collection.delete_token.clone(),
+        collection: true,
+    }
+    .render_page()
+}
+
+fn files_label(count: usize) -> String {
+    match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    }
+}
+
+fn total_size(files: &[UploadRecord]) -> u64 {
+    files.iter().map(|file| file.size_bytes).sum()
 }
 
 // Cap on how much of an upload we read to show inline on the download page.
@@ -2802,8 +3461,8 @@ fn render_download_page(
         chrome: PageChrome::new(config),
         filename: record.original_filename.clone(),
         size: human_size(record.size_bytes),
-        created_at: record.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-        created_at_utc: record.created_at.format("%-d %b %Y, %H:%M UTC").to_string(),
+        created_at: machine_time(record.created_at),
+        created_at_utc: readable_time(record.created_at),
         expires_in: format_duration(record.expires_at - Utc::now()),
         download_url: format!("{base_url}/raw/{}/{}", record.code, encoded),
         download_page_url: format!("{base_url}/{}", record.code),
@@ -2819,8 +3478,79 @@ fn render_download_page(
     .render_page()
 }
 
+fn render_collection_page(
+    collection: &CollectionRecord,
+    files: &[UploadRecord],
+    kinds: &[Option<&'static FileKind>],
+    base_url: &str,
+    config: &AppConfig,
+) -> String {
+    let tiles = files
+        .iter()
+        .zip(kinds)
+        .map(|(file, kind)| {
+            let encoded = urlencoding::encode(&file.original_filename);
+            let image = kind
+                .and_then(|kind| kind.inline.as_ref())
+                .is_some_and(|inline| inline.preview == Preview::Image);
+            Tile {
+                name: file.original_filename.clone(),
+                size: human_size(file.size_bytes),
+                page_path: format!("/{}/{encoded}", file.code),
+                thumbnail: (image && file.size_bytes <= MAX_IMAGE_PREVIEW_BYTES)
+                    .then(|| format!("/raw/{}/{encoded}?inline=1", file.code)),
+                kind: tile_kind(&file.original_filename, *kind),
+            }
+        })
+        .collect();
+    let now = Utc::now();
+    let links = CollectionInfo::new(collection, base_url, now);
+    CollectionTemplate {
+        chrome: PageChrome::new(config),
+        heading: files_label(files.len()),
+        total_size: human_size(total_size(files)),
+        created_at: machine_time(collection.created_at),
+        created_at_utc: readable_time(collection.created_at),
+        expires_in: format_duration(collection.expires_at - now),
+        page_url: links.page_url,
+        zip_url: links.zip_url,
+        tiles,
+    }
+    .render_page()
+}
+
+// For <time datetime>, which app.js shows as relative time
+fn machine_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+// What a page shows without JS
+fn readable_time(at: DateTime<Utc>) -> String {
+    at.format("%-d %b %Y, %H:%M UTC").to_string()
+}
+
+// What a tile without a thumbnail says the file is: the sniffed kind, or
+// failing that the name's extension, as a file manager's icon would
+fn tile_kind(name: &str, kind: Option<&'static FileKind>) -> String {
+    if let Some(kind) = kind {
+        return kind.label.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && (1..=5).contains(&extension.len())
+                && extension.chars().all(|ch| ch.is_ascii_alphanumeric()) =>
+        {
+            format!("{} file", extension.to_ascii_uppercase())
+        }
+        _ => "File".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod api_tests;
+#[cfg(test)]
+mod collection_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2855,7 +3585,7 @@ mod tests {
         }
     }
 
-    fn test_config(data_dir: PathBuf) -> AppConfig {
+    pub(super) fn test_config(data_dir: PathBuf) -> AppConfig {
         AppConfig {
             data_dir,
             max_file_size: 1024 * 1024,
@@ -3003,6 +3733,7 @@ mod tests {
             name: None,
             format: None,
             output: None,
+            collection: None,
         };
         assert_eq!(
             upload_response_mode(&headers, &params),
@@ -3019,6 +3750,7 @@ mod tests {
             name: None,
             format: None,
             output: None,
+            collection: None,
         };
         assert_eq!(
             upload_response_mode(&headers, &params),
@@ -3038,6 +3770,7 @@ mod tests {
             name: None,
             format: None,
             output: None,
+            collection: None,
         };
         assert_eq!(
             upload_response_mode(&headers, &params),
@@ -3054,6 +3787,7 @@ mod tests {
             name: None,
             format: None,
             output: Some(" plain ".to_string()),
+            collection: None,
         };
         assert_eq!(
             upload_response_mode(&headers, &params),
@@ -3070,6 +3804,7 @@ mod tests {
             name: None,
             format: Some("json".to_string()),
             output: None,
+            collection: None,
         };
         assert_eq!(
             upload_response_mode(&headers, &params),
@@ -3358,9 +4093,11 @@ mod tests {
             original_filename: name.to_string(),
             size_bytes,
             sha256_hex: String::new(),
+            crc32: None,
             created_at: Utc::now(),
             expires_at: Utc::now() + ChronoDuration::hours(1),
             delete_token: String::new(),
+            collection: None,
         }
     }
 
@@ -3763,7 +4500,7 @@ mod tests {
             .unwrap()
     }
 
-    fn stored_file_count(state: &AppState) -> usize {
+    pub(super) fn stored_file_count(state: &AppState) -> usize {
         std::fs::read_dir(state.config.data_dir.join("files"))
             .unwrap()
             .count()
@@ -5086,7 +5823,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let app = test_app(test_state(tmp.path()).await);
 
-        for name in ["manifest.webmanifest", "sw.js", "share"] {
+        for name in ["manifest.webmanifest", "sw.js", "share", "collections"] {
             let response = app
                 .clone()
                 .oneshot(
@@ -5150,9 +5887,11 @@ mod tests {
             original_filename: "quiet.txt".to_string(),
             size_bytes: 12,
             sha256_hex: String::new(),
+            crc32: None,
             created_at: Utc::now(),
             expires_at: Utc::now() + ChronoDuration::hours(1),
             delete_token: String::new(),
+            collection: None,
         };
         let hero = hero_of(&render_download_page(
             &record,
@@ -5221,9 +5960,11 @@ mod tests {
             original_filename: "report.pdf".to_string(),
             size_bytes: 2048,
             sha256_hex: String::new(),
+            crc32: None,
             created_at: Utc::now(),
             expires_at: Utc::now() + ChronoDuration::hours(3),
             delete_token: String::new(),
+            collection: None,
         };
         let html = render_download_page(&record, "https://example.com", None, None, &state.config);
         assert!(html.contains(r#"property="og:title""#));
@@ -5243,9 +5984,11 @@ mod tests {
             original_filename: r#"a" onmouseover="x"#.to_string(),
             size_bytes: 10,
             sha256_hex: String::new(),
+            crc32: None,
             created_at: Utc::now(),
             expires_at: Utc::now() + ChronoDuration::hours(1),
             delete_token: String::new(),
+            collection: None,
         };
         let html = render_download_page(&record, "https://example.com", None, None, &state.config);
         assert!(
@@ -5638,11 +6381,16 @@ mod tests {
         let limiter = RateLimiter::new(60).unwrap(); // 1 token/sec refill
         let start = Instant::now();
         for _ in 0..60 {
-            assert!(limiter.allow_at("ip", start));
+            assert!(limiter.acquire_at("ip", start).is_ok());
         }
-        assert!(!limiter.allow_at("ip", start), "bucket should be empty");
         assert!(
-            limiter.allow_at("ip", start + Duration::from_secs(2)),
+            limiter.acquire_at("ip", start).is_err(),
+            "bucket should be empty"
+        );
+        assert!(
+            limiter
+                .acquire_at("ip", start + Duration::from_secs(2))
+                .is_ok(),
             "bucket should refill over time"
         );
     }
@@ -5784,7 +6532,8 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
             if expected == StatusCode::TOO_MANY_REQUESTS {
-                assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "60");
+                // 2 a minute refills one every 30 seconds
+                assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "30");
             }
         }
     }
@@ -6051,9 +6800,11 @@ mod tests {
             original_filename: "{{download_url}}".to_string(),
             size_bytes: 3,
             sha256_hex: String::new(),
+            crc32: None,
             created_at: Utc::now(),
             expires_at: Utc::now() + ChronoDuration::hours(1),
             delete_token: String::new(),
+            collection: None,
         };
         let html = render_download_page(&record, "https://example.com", None, None, &state.config);
         assert!(

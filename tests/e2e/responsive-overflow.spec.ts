@@ -2,6 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { batch, shareBatch } from './collection-helpers';
 
 // A page that scrolls sideways on a phone is a layout bug, not a style
 // preference: the content is genuinely unreachable without panning. The cause
@@ -107,5 +108,35 @@ test.describe('narrow viewport', () => {
   test('the 404 page does not scroll sideways', async ({ page }) => {
     await page.goto('/definitely-not-a-code');
     await expectNoSidewaysScroll(page, '404 page');
+  });
+});
+
+test.describe('390 px phone', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test('the upload page with the one-link option does not scroll sideways', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#file').setInputFiles(batch(2, { images: 0 }));
+    await expect(page.locator('#one-link-option')).toBeVisible();
+    await expectNoSidewaysScroll(page, 'upload page, one-link option shown');
+  });
+
+  test('the one-link result card does not scroll sideways, files open or not', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#file').setInputFiles(batch(3, { images: 2, longNames: true }));
+    await page.locator('button[type="submit"]').click();
+    await expect(page.locator('[data-result] h3')).toHaveText('Uploaded');
+    await expectNoSidewaysScroll(page, 'one-link result');
+    await page.locator('.file-results summary').click();
+    await expectNoSidewaysScroll(page, 'one-link result, files listed');
+  });
+
+  test('the collection page does not scroll sideways, share section open or not', async ({ page }) => {
+    const created = await shareBatch(page.request, batch(6, { images: 3, longNames: true }));
+    await page.goto(created.page_url);
+    await expectNoSidewaysScroll(page, 'collection page');
+    await page.getByText('Share and verify').click();
+    await expect(page.locator('.qr-block svg')).toBeVisible();
+    await expectNoSidewaysScroll(page, 'collection page, share section open');
   });
 });

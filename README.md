@@ -73,6 +73,29 @@ Prefer `X-Upload-Token` when DKSend sits behind a reverse proxy: proxy auth midd
 
 The web UI shows an "Upload token" field when a token is configured. Downloads stay public; anyone with a share link can fetch the file.
 
+## Collections
+
+One link for many files. In the web UI, pick or drop more than one file and leave **One link for all files** ticked: the page creates a collection, uploads the files into it one by one, and shows one result card with the collection's link, its QR code and a Delete all link. Untick it for a separate link per file.
+
+The collection's page at `/{code}` shows every file as a tile (images as thumbnails, everything else by kind and size), each linking to its own download page, and **Download all (.zip)**. The zip is built while it is sent, uncompressed, so a large collection needs no extra disk or memory on the server; past 4 GiB it uses ZIP64. Entry names are the files' names with `/`, `\` and `:` replaced by `_`, and repeats, ignoring case, numbered `a.jpg`, `a (2).jpg`.
+
+From the command line, create a collection, then upload into it with its `delete_token` as `X-Collection-Token` (`--url-query` needs curl 7.87 or later; it keeps the file's name in the URL path, which a `?collection=` written into the URL would drop):
+
+```bash
+c=$(curl -s -X POST "http://localhost:3000/collections?expires=1d")
+code=$(echo "$c" | jq -r .code); token=$(echo "$c" | jq -r .delete_token)
+for f in photos/*.jpg; do
+  curl -H "X-Collection-Token: $token" --upload-file "$f" --url-query "collection=$code" http://localhost:3000/
+done
+echo "$c" | jq -r .page_url                                # share this
+curl -fLOJ "http://localhost:3000/zip/$code"                # all files as <code>.zip
+```
+
+- `POST /collections` takes `expires` like an upload and needs `UPLOAD_TOKEN` when the server has one. It replies with `code`, `page_url`, `zip_url`, `expires_at`, `delete_token` and `delete_url`, always as JSON.
+- Each file keeps its own code, page and delete token, and expires with its collection; `?expires=` on a file that joins one is ignored. One rejected file doesn't affect the others.
+- `GET /{code}` with `Accept: application/json` returns the collection and each file's info. `GET /zip/{code}` downloads the zip, counting as one lookup against the rate limit however many files it holds.
+- The collection's delete token deletes every file in it, through `delete_url` or `DELETE /{code}` just like a file's. Deleting one file with its own token removes it from the collection. Cleanup removes expired collections, and collections left empty for an hour after they were created.
+
 ## Share text
 
 The web UI has a **File / Text** toggle. Switch to **Text**, paste or type into the box, and share the link — the snippet is stored as a `text/plain` upload and rides the same expiry, delete, and size limits as a file. Recipients see it rendered inline on the download page (see below), with a copy button.
@@ -96,13 +119,13 @@ Every upload gets its own secret delete token, returned as `delete_token`/`delet
 - `curl -X DELETE "$delete_url"` (`DELETE /{code}?token=<delete_token>` works too), or
 - `curl -X DELETE -H "Authorization: Bearer $delete_token" http://localhost:3000/{code}`, which keeps the token out of URLs and proxy logs. If a request sends both, a non-empty `?token=` is used and the header is ignored, so a `delete_url` keeps working behind a proxy that adds its own bearer token.
 
-Deleting removes the file and its metadata immediately. A second delete returns 404. Uploads created before this feature have no delete token and can only expire.
+Deleting removes the file and its metadata immediately. A second delete returns 404. Uploads created before this feature have no delete token and can only expire. A collection's delete token works the same way and deletes every file in the collection.
 
 ## API
 
 The HTTP API is described in OpenAPI 3.1 at `GET /openapi.json` (source: [src/openapi.json](src/openapi.json)). A contract test checks every route and real responses against it, so it stays accurate.
 
-- File info as JSON: `GET /{code}` with `Accept: application/json` returns the upload's metadata, using the upload reply's field names without `success`, `delete_token`, `delete_url` and `warning`. Unknown codes get 404 and expired uploads 410, both as JSON errors. Browsers still get the download page.
+- File info as JSON: `GET /{code}` with `Accept: application/json` returns the upload's metadata, using the upload reply's field names without `success`, `delete_token`, `delete_url` and `warning`; for a collection, its `page_url`, `zip_url`, expiry and `files`, each in that shape. Unknown codes get 404 and expired uploads 410, both as JSON errors. Browsers still get the download page.
 
   ```bash
   curl -H "Accept: application/json" http://localhost:3000/abc123
@@ -114,7 +137,7 @@ The HTTP API is described in OpenAPI 3.1 at `GET /openapi.json` (source: [src/op
 
 ## Admin
 
-When `UPLOAD_TOKEN` is set, `GET /admin` shows a token form; entering the token lists all active uploads (code, filename, size, upload time, expiry) with a per-file Delete button. Without `UPLOAD_TOKEN` the admin endpoints return 404.
+When `UPLOAD_TOKEN` is set, `GET /admin` shows a token form; entering the token lists all active uploads (code, filename, size, upload time, expiry) with a per-file Delete button. A file in a collection shows the collection's code beside its own. Without `UPLOAD_TOKEN` the admin endpoints return 404.
 
 Note that `UPLOAD_TOKEN` is therefore a full admin credential: anyone holding it can list and delete every upload, including ones created before delete tokens existed. Token attempts are slowed by the lookup rate limit, so a busy admin session can hit HTTP 429 — raise `RATE_LIMIT_LOOKUPS_PER_MIN` if that bites.
 
@@ -135,7 +158,7 @@ All configuration is via environment variables; every one is optional.
 | `TRUSTED_PROXIES` | unset (no proxy trusted) | Comma-separated IPs/CIDRs of your reverse proxies, e.g. `172.16.0.0/12` in Docker. Only requests from these may name the client IP in `X-Forwarded-For`; see [Limits](#limits). An invalid entry stops startup. |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Storage path for the database and files. Files are located from it at runtime, so the directory can be moved, or the server started from another working directory, without breaking links. |
 | `HOST` / `PORT` | `0.0.0.0` / `3000` | Bind address and listen port. |
-| `CLEANUP_INTERVAL` | `1h` (minimum `1m`) | How often expired uploads are purged and orphaned files (no metadata row and untouched for a day, e.g. after a crash mid-upload) are deleted. |
+| `CLEANUP_INTERVAL` | `1h` (minimum `1m`) | How often expired uploads and collections are purged, collections empty for an hour removed, and orphaned files (no metadata row and untouched for a day, e.g. after a crash mid-upload) deleted. |
 | `ACCESS_LOG` | on (`0`/`false`/`off` disables) | Per-request log lines on stderr. |
 | `BRAND_TITLE` | `Send Files` | HTML title and page heading. |
 | `BRAND_DESCRIPTION` | empty | Optional tagline below the heading. |
@@ -147,12 +170,13 @@ The web UI follows this configuration: the client-side size check uses `MAX_FILE
 ## Web UI
 
 - Uploads show a live progress bar with transferred/total bytes.
-- Select or drop multiple files: they upload one after another, each getting its own result card with links and QR code. The filename override applies only when a single file is selected.
+- Select or drop multiple files: they upload one after another into one collection with one link (see [Collections](#collections)), or, with **One link for all files** unticked, each with its own result card, links and QR code. The filename override applies only when a single file is selected.
+- When the server's rate limit refuses an upload, the page waits as long as its `Retry-After` says, shows "Waiting for the server…", and sends the file again.
 - Paste a file or screenshot (Ctrl/Cmd+V) anywhere on the upload page to select it; pasted files get a generated name like `pasted-2026-06-10-181203.png`. Pasting text into the token or filename fields works as usual.
 
 ## Install and Share-to
 
-The web UI installs as an app: Chrome and Edge offer Install in the address bar or menu, and Android's Chrome offers Add to Home screen. The installed app appears in the system Share menu, so a photo goes from the gallery in two taps: Share, then the app. It opens with the shared files selected, or with shared text and links in Text mode; pick the expiry, enter the token if the server needs one, and press Upload. Nothing uploads on its own.
+The web UI installs as an app: Chrome and Edge offer Install in the address bar or menu, and Android's Chrome offers Add to Home screen. The installed app appears in the system Share menu, so a photo goes from the gallery in two taps: Share, then the app. It opens with the shared files selected (several go up under one link, as a [collection](#collections)), or with shared text and links in Text mode; pick the expiry, enter the token if the server needs one, and press Upload. Nothing uploads on its own.
 
 - The share is held in the browser's own storage (by a service worker at `/sw.js`) until the page picks it up, then deleted. A share bigger than the storage the browser grants the site, which can happen with a long video on a nearly full phone, opens the app with a message instead; choose the file in the page.
 - The manifest is `/manifest.webmanifest`, named after `BRAND_TITLE`. The service worker handles only the share: every other request goes to the server as before, so nothing works offline.
@@ -167,12 +191,14 @@ One line per request is written to stderr (where `docker logs` collects it):
 
 ```
 2026-06-10T18:21:03Z event=upload ip=1.2.3.4 status=201 code=ab3x9k size=11 file=report.pdf
+2026-06-10T18:21:05Z event=collection ip=1.2.3.4 status=201 code=kq7r2m
+2026-06-10T18:21:06Z event=upload ip=1.2.3.4 status=201 code=t4hw8n size=20480 file=a.jpg collection=kq7r2m
 2026-06-10T18:22:41Z event=page ip=5.6.7.8 status=200 code=ab3x9k
 2026-06-10T18:22:44Z event=download ip=5.6.7.8 status=200 code=ab3x9k
 2026-06-10T18:25:02Z event=delete ip=1.2.3.4 status=200 code=ab3x9k outcome=deleted
 ```
 
-Events: `upload` (201/401/429/507), `page` and `download` (200/404/410/429 — 404s are what share-code guessing looks like), `delete` (with `outcome=`). Lines are grep-friendly: `grep 'status=404'`, `grep 'code=ab3x9k'`. Set `ACCESS_LOG=0` to disable.
+Events: `upload` (201/401/403/404/410/429/507), `collection` (201/401/429), `page`, `download` and `zip` (200/404/410/429 — 404s are what share-code guessing looks like), `delete` (with `outcome=`). Lines are grep-friendly: `grep 'status=404'`, `grep 'code=ab3x9k'`. Set `ACCESS_LOG=0` to disable.
 
 ## Health check
 
@@ -315,12 +341,12 @@ CI also runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `
 - Expiry is clamped to a minimum of 5 minutes and a maximum of `MAX_EXPIRY` (default 7 days).
 - Filenames in URLs are cosmetic; mismatches redirect to the canonical name.
 - Expired uploads return HTTP 410.
-- Share codes are 6 random characters from lowercase letters and digits without `o`/`0` (about 1.5 billion combinations), longer if a collision forces it. Codes from older versions, which started at 3 characters, keep working.
+- Share codes are 6 random characters from lowercase letters and digits without `o`/`0` (about 1.5 billion combinations), longer if a collision forces it. Codes from older versions, which started at 3 characters, keep working. Files and collections draw from the same codes, so a code names one or the other.
 
 ## Limits
 
 - When `MAX_TOTAL_STORAGE` is set, uploads that would exceed it are rejected with HTTP 507. Usage counts all uploads still on disk, including expired ones awaiting cleanup. Concurrent uploads are checked individually, so the cap can briefly overshoot by up to one `MAX_FILE_SIZE` per in-flight upload.
-- Rate-limited requests get HTTP 429 with a `Retry-After` header. Lookup limits apply to download pages and raw downloads to slow share-code guessing.
+- Rate-limited requests get HTTP 429 with a `Retry-After` header: the whole seconds until the client's limit has a request to spare, e.g. 3 at the default 20 uploads a minute. Lookup limits apply to download pages and raw downloads to slow share-code guessing. Creating a collection counts as an upload, and a collection's zip as one lookup.
 - Limits, and the access log's `ip=`, are keyed by client IP: by default the address of the connection itself. `X-Forwarded-For` is ignored, since any client can send it. Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's address: for requests from it, DKSend reads `X-Forwarded-For` from the right, skips addresses in `TRUSTED_PROXIES`, and takes the first one that isn't — the address your proxy saw. The proxy must append to the header, not pass the client's copy through (Caddy and Traefik do; nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
 - In Docker, a proxy on the host reaching a published port shows up as the bridge gateway (e.g. `172.17.0.1`), and a proxy container as its address on the shared network; `TRUSTED_PROXIES=172.16.0.0/12` covers Docker's default networks (`docker network inspect` shows yours). Trust only addresses nothing but your proxy connects from: with a proxy on the host, publish the port on localhost only (`-p 127.0.0.1:3000:3000`); with a proxy container, don't publish DKSend's port at all.
 - **Upgrading:** earlier versions trusted `X-Forwarded-For` from anyone, so rotating the header got around the rate limits. Behind a reverse proxy without `TRUSTED_PROXIES`, every request now comes from the proxy: all clients share one rate-limit bucket and the access log shows the proxy's IP. Set `TRUSTED_PROXIES` when you upgrade.
