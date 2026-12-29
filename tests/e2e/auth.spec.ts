@@ -2,9 +2,9 @@ import { test, expect } from '@playwright/test';
 import { writeFileSync, mkdtempSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { startTokenServer, TokenServer, TOKEN } from './token-server';
+import { startTokenServer, ExtraServer, TOKEN } from './servers';
 
-let server: TokenServer;
+let server: ExtraServer;
 
 test.beforeAll(async ({}, workerInfo) => {
   server = await startTokenServer(workerInfo.parallelIndex);

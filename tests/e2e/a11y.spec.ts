@@ -3,7 +3,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openWithWorker, shareFromMenu, tempFile } from './share-menu';
-import { startTokenServer, TokenServer, TOKEN } from './token-server';
+import { startTokenServer, ExtraServer, TOKEN } from './servers';
 
 // Every rule axe runs by default, failing on serious and critical violations.
 // No rule is ignored.
@@ -124,7 +124,7 @@ test.describe('at phone width', () => {
 });
 
 test.describe('with UPLOAD_TOKEN set', () => {
-  let server: TokenServer;
+  let server: ExtraServer;
 
   test.beforeAll(async ({}, workerInfo) => {
     server = await startTokenServer(workerInfo.parallelIndex);
