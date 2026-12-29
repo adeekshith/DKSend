@@ -15,12 +15,37 @@
         <header class="file-head">
           <div class="file-meta">
             <h2>{{ filename }}</h2>
-            <p><span class="meta-fact">{{ size }}</span>&nbsp;· <span class="meta-fact">uploaded <time datetime="{{ created_at }}">{{ created_at_utc }}</time></span>&nbsp;· <span class="meta-fact expiry">expires in {{ expires_in }}</span></p>
+            <p>{% if let Some(kind) = kind %}<span class="meta-fact">{{ kind.label }}</span>&nbsp;· {% endif %}<span class="meta-fact">{{ size }}</span>&nbsp;· <span class="meta-fact">uploaded <time datetime="{{ created_at }}">{{ created_at_utc }}</time></span>&nbsp;· <span class="meta-fact expiry">expires in {{ expires_in }}</span></p>
+            {%- if let Some(warning) = kind_warning %}
+            <p class="notice-warn">{{ warning }}</p>
+            {%- endif %}
           </div>
           <div class="actions">
             <a class="btn btn-primary" href="{{ download_url }}">Download</a>
+            {#- No embedded viewer: a frame of this site's own would fall to the
+                frame-ancestors 'none' the page itself may be sent with. -#}
+            {%- if let Some(media) = media %}{% if media.kind == Preview::Pdf %}
+            <a class="btn btn-secondary" href="{{ media.url }}" target="_blank" rel="noopener">Open in browser</a>
+            {%- endif %}{% endif %}
           </div>
         </header>
+        {%- if let Some(media) = media %}
+        {%- match media.kind %}
+        {%- when Preview::Image %}
+        <div class="content-block media-preview">
+          <a href="{{ media.url }}" target="_blank" rel="noopener" title="Open full size in a new tab"><img src="{{ media.url }}" alt="{{ filename }}"></a>
+        </div>
+        {%- when Preview::Video %}
+        <div class="content-block media-preview">
+          <video src="{{ media.url }}" controls preload="metadata"></video>
+        </div>
+        {%- when Preview::Audio %}
+        <div class="content-block media-preview">
+          <audio src="{{ media.url }}" controls preload="metadata"></audio>
+        </div>
+        {%- when Preview::Pdf %}
+        {%- endmatch %}
+        {%- endif %}
         {%- if let Some(preview) = preview %}
         <div class="content-block">
           <div class="content-head">
@@ -43,9 +68,9 @@
           <button type="button" class="text-expand" data-expand aria-controls="file-contents" aria-expanded="false" hidden>Show all {{ preview.line_label() }}</button>
         </div>
         {%- endif %}
-        {#- A text page leads with the text, so the share details fold away; a
-            binary page has nothing else to show. -#}
-        <details class="share"{% if preview.is_none() %} open{% endif %}>
+        {#- A page that shows the file leads with it, so the share details fold
+            away; any other binary page has nothing else to show. -#}
+        <details class="share"{% if preview.is_none() && media.is_none() %} open{% endif %}>
           <summary>Share and verify <span class="hint">QR · links · SHA-256 · curl</span></summary>
           <div class="qr-block" role="img" aria-label="QR code for this share link" data-qr="{{ download_page_url }}"></div>
           <div class="link-list">

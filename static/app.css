@@ -693,6 +693,30 @@
     border-color: var(--stroke);
   }
 
+  /* Scaled down to fit, never taller than the text preview; a video takes
+     the full width and letterboxes inside it. */
+  .media-preview {
+    display: flex;
+    justify-content: center;
+    padding: 12px;
+  }
+
+  .media-preview > a {
+    max-width: 100%;
+  }
+
+  .media-preview img,
+  .media-preview video {
+    display: block;
+    max-width: 100%;
+    max-height: 60vh;
+  }
+
+  .media-preview video,
+  .media-preview audio {
+    width: 100%;
+  }
+
   /* Quiet by design: the share tools are one click away, not the page. */
   .share {
     margin-top: 20px;

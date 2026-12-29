@@ -136,6 +136,7 @@
         "description": "The file's bytes. HEAD answers with the same headers and no body.",
         "parameters": [
           { "$ref": "#/components/parameters/Code" },
+          { "$ref": "#/components/parameters/Inline" },
           { "$ref": "#/components/parameters/Range" },
           { "$ref": "#/components/parameters/IfRange" },
           { "$ref": "#/components/parameters/IfNoneMatch" },
@@ -163,6 +164,7 @@
         "parameters": [
           { "$ref": "#/components/parameters/Code" },
           { "$ref": "#/components/parameters/Filename" },
+          { "$ref": "#/components/parameters/Inline" },
           { "$ref": "#/components/parameters/Range" },
           { "$ref": "#/components/parameters/IfRange" },
           { "$ref": "#/components/parameters/IfNoneMatch" },
@@ -410,6 +412,12 @@
         "in": "header",
         "description": "Answer 412 unless the file has one of these ETags.",
         "schema": { "type": "string" }
+      },
+      "Inline": {
+        "name": "inline",
+        "in": "query",
+        "description": "`1` asks for the file to be shown rather than saved. It is, as its own type with `Content-Disposition: inline`, only when its first bytes are a PNG, JPEG, GIF, WebP or AVIF image, MP4 or WebM video, MP3, M4A, AAC, Ogg, WAV or FLAC audio, or a PDF; the extension and the uploader's `Content-Type` play no part. Anything else, HTML, SVG and XML included, is sent as without it. Ranges and validators work the same either way.",
+        "schema": { "type": "string" }
       }
     },
     "requestBodies": {
@@ -447,8 +455,18 @@
       },
       "ContentDisposition": {
         "required": true,
-        "description": "`attachment` with an ASCII `filename` and the exact UTF-8 name in `filename*` (RFC 6266).",
-        "schema": { "type": "string", "pattern": "^attachment" }
+        "description": "`attachment`, or `inline` when shown inline, with an ASCII `filename` and the exact UTF-8 name in `filename*` (RFC 6266).",
+        "schema": { "type": "string", "pattern": "^(attachment|inline);" }
+      },
+      "NoSniff": {
+        "required": false,
+        "description": "Sent when the file is shown inline, so browsers keep to its sniffed type.",
+        "schema": { "const": "nosniff" }
+      },
+      "InlinePolicy": {
+        "required": false,
+        "description": "Sent when the file is shown inline: no scripts, no requests, no framing.",
+        "schema": { "const": "sandbox; default-src 'none'; frame-ancestors 'none'" }
       },
       "ContentRange": {
         "required": true,
@@ -518,27 +536,43 @@
         }
       },
       "Download": {
-        "description": "The whole file.",
+        "description": "The whole file: an `application/octet-stream` attachment, or with `inline=1` and an allowlisted file, its own type.",
         "headers": {
           "ETag": { "$ref": "#/components/headers/ETag" },
           "Repr-Digest": { "$ref": "#/components/headers/ReprDigest" },
           "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
           "Accept-Ranges": { "$ref": "#/components/headers/AcceptRanges" },
-          "Last-Modified": { "$ref": "#/components/headers/LastModified" }
+          "Last-Modified": { "$ref": "#/components/headers/LastModified" },
+          "X-Content-Type-Options": { "$ref": "#/components/headers/NoSniff" },
+          "Content-Security-Policy": { "$ref": "#/components/headers/InlinePolicy" }
         },
-        "content": { "application/octet-stream": {} }
+        "content": {
+          "application/octet-stream": {},
+          "image/png": {}, "image/jpeg": {}, "image/gif": {}, "image/webp": {}, "image/avif": {},
+          "video/mp4": {}, "video/webm": {},
+          "audio/mpeg": {}, "audio/mp4": {}, "audio/aac": {}, "audio/ogg": {}, "audio/wav": {}, "audio/flac": {},
+          "application/pdf": {}
+        }
       },
       "PartialDownload": {
-        "description": "The requested range. `Repr-Digest` still covers the whole file.",
+        "description": "The requested range, typed as the whole file would be. `Repr-Digest` still covers the whole file.",
         "headers": {
           "Content-Range": { "$ref": "#/components/headers/ContentRange" },
           "ETag": { "$ref": "#/components/headers/ETag" },
           "Repr-Digest": { "$ref": "#/components/headers/ReprDigest" },
           "Content-Disposition": { "$ref": "#/components/headers/ContentDisposition" },
           "Accept-Ranges": { "$ref": "#/components/headers/AcceptRanges" },
-          "Last-Modified": { "$ref": "#/components/headers/LastModified" }
+          "Last-Modified": { "$ref": "#/components/headers/LastModified" },
+          "X-Content-Type-Options": { "$ref": "#/components/headers/NoSniff" },
+          "Content-Security-Policy": { "$ref": "#/components/headers/InlinePolicy" }
         },
-        "content": { "application/octet-stream": {} }
+        "content": {
+          "application/octet-stream": {},
+          "image/png": {}, "image/jpeg": {}, "image/gif": {}, "image/webp": {}, "image/avif": {},
+          "video/mp4": {}, "video/webm": {},
+          "audio/mpeg": {}, "audio/mp4": {}, "audio/aac": {}, "audio/ogg": {}, "audio/wav": {}, "audio/flac": {},
+          "application/pdf": {}
+        }
       },
       "NotModified": {
         "description": "`If-None-Match` named the file's current ETag.",
