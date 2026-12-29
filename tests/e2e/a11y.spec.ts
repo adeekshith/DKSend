@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { batch, dropFiles, shareBatch } from './collection-helpers';
 import { openWithWorker, shareFromMenu, tempFile } from './share-menu';
-import { startTokenServer, ExtraServer, TOKEN } from './servers';
+import { ownServer } from './own-server';
 
 // Every rule axe runs by default, failing on serious and critical violations.
 // No rule is ignored.
@@ -150,10 +150,11 @@ test.describe('at phone width', () => {
 });
 
 test.describe('with UPLOAD_TOKEN set', () => {
-  let server: ExtraServer;
+  const TOKEN = 'a11y-upload-token';
+  let server: Awaited<ReturnType<typeof ownServer>>;
 
-  test.beforeAll(async ({}, workerInfo) => {
-    server = await startTokenServer(workerInfo.parallelIndex);
+  test.beforeAll(async () => {
+    server = await ownServer({ UPLOAD_TOKEN: TOKEN });
   });
 
   test.afterAll(() => server?.stop());

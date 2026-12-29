@@ -2,12 +2,14 @@ import { test, expect } from '@playwright/test';
 import { writeFileSync, mkdtempSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { startTokenServer, ExtraServer, TOKEN } from './servers';
+import { ownServer } from './own-server';
 
-let server: ExtraServer;
+// The shared server runs without UPLOAD_TOKEN
+const TOKEN = 'e2e-upload-token';
+let server: Awaited<ReturnType<typeof ownServer>>;
 
-test.beforeAll(async ({}, workerInfo) => {
-  server = await startTokenServer(workerInfo.parallelIndex);
+test.beforeAll(async () => {
+  server = await ownServer({ UPLOAD_TOKEN: TOKEN });
 });
 
 test.afterAll(() => server?.stop());
