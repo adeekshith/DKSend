@@ -142,3 +142,42 @@ describe('design token contrast', () => {
     assert.deepEqual(offenders, [], `use var(--on-accent) instead: ${JSON.stringify(offenders)}`);
   });
 });
+
+// The text preview sits on --card tinted toward --ink (.content-block), so the
+// syntax colours are checked on that mix rather than on a token of its own.
+describe('syntax colour contrast on the text preview', () => {
+  const surface = code.match(
+    /\.content-block \{[^}]*background: color-mix\(in srgb, var\((--[\w-]+)\), var\((--[\w-]+)\) (\d+)%\);/,
+  );
+  const syntaxTokens = Object.keys(tokens).filter((name) => name.startsWith('--tok-'));
+
+  // color-mix() in srgb: a straight blend of the 0..255 channels.
+  const mix = (base, tint, share) =>
+    '#' +
+    [16, 8, 0]
+      .map((shift) => {
+        const channelOf = (hex) => (parseInt(hex.slice(1), 16) >> shift) & 255;
+        return Math.round(channelOf(base) * (1 - share) + channelOf(tint) * share);
+      })
+      .map((value) => value.toString(16).padStart(2, '0'))
+      .join('');
+
+  it('reads the preview surface and the syntax tokens from the stylesheet', () => {
+    assert.ok(surface, '.content-block background must be a color-mix of two tokens');
+    assert.ok(syntaxTokens.length >= 8, `only ${syntaxTokens}`);
+  });
+
+  for (const scheme of ['light', 'dark']) {
+    for (const name of syntaxTokens) {
+      it(`${name} clears ${TEXT}:1 in ${scheme}`, () => {
+        const [, base, tint, percent] = surface;
+        const background = mix(tokens[base][scheme], tokens[tint][scheme], percent / 100);
+        const ratio = contrast(tokens[name][scheme], background);
+        assert.ok(
+          ratio >= TEXT,
+          `${name} in ${scheme}: ${tokens[name][scheme]} on ${background} is ${ratio.toFixed(2)}:1`,
+        );
+      });
+    }
+  }
+});
