@@ -98,7 +98,7 @@ test.describe('a coloured preview', () => {
 
   test('leaves the text, its line spans, Copy and selection exactly as they were', async ({ page, context }) => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-    const text = `\n${RUST}\t// after a tab\nfn z() {}\n`;
+    const text = `\n${RUST}\t// after a tab, then CRLF\r\nfn z() {}\r\n`;
     await page.goto(await share(page, 'plain.txt', text));
     const plainMarkup = await preview(page).innerHTML();
 
@@ -118,7 +118,7 @@ test.describe('a coloured preview', () => {
       getSelection()!.addRange(range);
       return getSelection()!.toString();
     });
-    expect(selected, 'no line numbers; Chromium leaves out the last newline').toBe(text.replace(/\n$/, ''));
+    expect(selected, 'no line numbers; Chromium leaves out the last line ending').toBe(text.replace(/\r?\n$/, ''));
   });
 
   test('keeps Wrap and Show all working', async ({ page }) => {
