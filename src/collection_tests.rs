@@ -504,7 +504,7 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
         )),
         "{html}"
     );
-    assert!(html.contains(&format!(r#"<meta property="og:title" content="5 files">"#)));
+    assert!(html.contains(r#"<meta property="og:title" content="5 files">"#));
     for script in ["<script>", " style=\"", "<iframe"] {
         assert!(
             !html.contains(script),
