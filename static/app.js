@@ -590,12 +590,12 @@ if (uploadForm) {
         <div class="link-list">
           <div class="link-row">
             <span class="row-label">Page</span>
-            <input type="text" readonly value="${escapeHtml(collection.page_url)}">
+            <input type="text" readonly value="${escapeHtml(collection.page_url)}" aria-label="Page link">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.page_url)}">Copy</button>
           </div>
           <div class="link-row">
             <span class="row-label">Delete all</span>
-            <input type="text" readonly value="${escapeHtml(collection.delete_url)}">
+            <input type="text" readonly value="${escapeHtml(collection.delete_url)}" aria-label="Delete all link">
             <button type="button" class="btn btn-secondary" data-copy="${escapeHtml(collection.delete_url)}">Copy</button>
           </div>
         </div>

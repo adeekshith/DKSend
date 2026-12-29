@@ -496,7 +496,7 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
     assert!(html.contains(r#"<details class="share">"#), "folded away");
     assert!(html.contains(&format!(r#"data-qr="http://localhost:3000/{code}""#)));
     assert!(html.contains(&format!(
-        r#"<input type="text" readonly value="http://localhost:3000/{code}">"#
+        r#"<input type="text" readonly value="http://localhost:3000/{code}" aria-label="Page link">"#
     )));
     assert!(
         html.contains(&format!(
