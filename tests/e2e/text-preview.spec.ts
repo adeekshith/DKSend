@@ -71,6 +71,29 @@ test.describe('Copy text', () => {
     expect(await copiedText(page)).toBe(text);
   });
 
+  // The parser reads a raw CR LF or lone CR as LF, so these copied as LF
+  // until the page wrote each CR as a character reference.
+  test('copies CRLF and lone CR line endings exactly', async ({ page }) => {
+    const text = '\r\nfirst\r\n\r\n\tsecond, café\r\nold mac\rstill line four\r\nlast\r';
+    await page.goto(await share(page, 'crlf.txt', text));
+    await expect(page.locator('.content-block > .content-head > span')).toHaveText('6 lines');
+    await expect(page.locator('#file-contents .ln')).toHaveCount(6);
+    expect(await preview(page).evaluate((el) => el.textContent)).toBe(text);
+    expect(await copiedText(page)).toBe(text);
+    const heights = await page
+      .locator('#file-contents .ln')
+      .evaluateAll((lines) => lines.map((line) => Math.round(line.getBoundingClientRect().height)));
+    expect(new Set(heights), `line heights: ${heights}`).toEqual(new Set([heights[0]]));
+  });
+
+  test('copies CRLF exactly past the 5,000-line cap', async ({ page }) => {
+    const text = `\r\n${'z\r\n'.repeat(5001)}`;
+    await page.goto(await share(page, 'crlf-huge.txt', text));
+    await expect(page.locator('#file-contents .ln')).toHaveCount(0);
+    expect(await preview(page).evaluate((el) => el.textContent)).toBe(text);
+    expect(await copiedText(page)).toBe(text);
+  });
+
   test('its accessible name says Copied!, then goes back to Copy text', async ({ page }) => {
     await page.goto(await share(page, 'name.txt', NOTE));
     const copy = copyButton(page);

@@ -1,9 +1,8 @@
 import { test, expect, Page } from '@playwright/test';
-import { ChildProcess, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { batch, dropFiles, shareBatch, unzip } from './collection-helpers';
+import { emptyUploadBucket, ownServer } from './own-server';
 
 const result = (page: Page) => page.locator('[data-result]');
 const linkValue = (page: Page, label: string) =>
@@ -203,45 +202,21 @@ test.describe('without JavaScript', () => {
 // Every other spec shares one server with the limiter off; this one starts
 // its own at 60 uploads a minute, so each wait is a second
 test.describe('a rate-limited server', () => {
-  const port = 3107;
-  const base = `http://127.0.0.1:${port}`;
-  let server: ChildProcess;
+  let server: Awaited<ReturnType<typeof ownServer>>;
 
   test.beforeAll(async () => {
-    const root = join(__dirname, '..', '..');
-    server = spawn(process.env.SERVER_BIN ?? join(root, 'target', 'debug', 'dksend'), [], {
-      cwd: root,
-      stdio: 'ignore',
-      env: {
-        ...process.env,
-        HOST: '127.0.0.1',
-        PORT: String(port),
-        DATA_DIR: mkdtempSync(join(tmpdir(), 'dksend-limited-')),
-        RATE_LIMIT_UPLOADS_PER_MIN: '60',
-        RATE_LIMIT_LOOKUPS_PER_MIN: '0',
-      },
-    });
-    await expect
-      .poll(async () => (await fetch(`${base}/healthz`).catch(() => null))?.status, { timeout: 20_000 })
-      .toBe(200);
+    server = await ownServer({ RATE_LIMIT_UPLOADS_PER_MIN: '60', RATE_LIMIT_LOOKUPS_PER_MIN: '0' });
   });
 
   test.afterAll(() => {
-    server?.kill();
+    server?.stop();
   });
 
   test('a batch that meets the limit waits out Retry-After and every file still lands', async ({ page }) => {
-    // Empty this address's bucket, so the page's own requests meet the limit
-    let refused;
-    for (let i = 0; i < 200 && !refused; i++) {
-      const response = await page.request.put(`${base}/?name=filler.txt`, { data: 'x' });
-      if (response.status() === 429) {
-        refused = response;
-      }
-    }
-    expect(refused?.headers()['retry-after'], 'a minute shared by 60 uploads').toBe('1');
+    const refused = await emptyUploadBucket(page.request, server.base);
+    expect(refused.headers()['retry-after'], 'a minute shared by 60 uploads').toBe('1');
 
-    await page.goto(`${base}/`);
+    await page.goto(`${server.base}/`);
     const paths = batch(3, { images: 1 });
     await page.locator('#file').setInputFiles(paths);
     await page.click('button[type="submit"]');
