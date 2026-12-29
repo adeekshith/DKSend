@@ -346,7 +346,8 @@ async fn the_collection_page_shows_each_file_as_a_tile() {
 
     assert!(html.contains(r#"<details class="share">"#), "folded away");
     assert!(html.contains(&format!(r#"data-qr="http://localhost:3000/{code}""#)));
-    assert!(html.contains(&format!(r#"<input type="text" readonly value="http://localhost:3000/{code}">"#)));
+    let page_link = format!(r#"<input type="text" readonly aria-label="Page link" value="http://localhost:3000/{code}">"#);
+    assert!(html.contains(&page_link), "{html}");
     assert!(html.contains(&format!("<pre id=\"curl-command\">curl -fLOJ '{zip_url}'</pre>")), "{html}");
     assert!(html.contains(&format!(r#"<meta property="og:title" content="5 files">"#)));
     for script in ["<script>", " style=\"", "<iframe"] {
@@ -542,6 +543,104 @@ async fn only_a_collection_has_a_zip() {
     }
 }
 
+fn ranged(code: &str, range: &str, extra: &[(&str, &str)]) -> Request<Body> {
+    let mut headers = vec![("range", range)];
+    headers.extend_from_slice(extra);
+    request(Method::GET, &format!("/zip/{code}"), &headers, "")
+}
+
+#[tokio::test]
+async fn download_all_resumes_from_where_it_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let (code, token) = collect(&app, "").await;
+    let big: Vec<u8> = (0..300_000u32).map(|index| (index * 13 % 251) as u8).collect();
+    join(&app, &code, &token, "small.txt", b"small").await;
+    let (doomed, doomed_token) = {
+        let joined = join(&app, &code, &token, "big.bin", &big).await;
+        (text(&joined["code"]), text(&joined["delete_token"]))
+    };
+    let full = download_all(&app, &code).await;
+    let len = full.body.len();
+    let etag = full.header(header::ETAG).expect("an ETag to resume against").to_string();
+    assert_eq!(full.header(header::ACCEPT_RANGES), Some("bytes"));
+
+    for (range, start, end) in [
+        ("bytes=1000-", 1000, len),
+        ("bytes=10-99", 10, 100),
+        ("bytes=-100", len - 100, len),
+        (&*format!("bytes=200000-{}", len + 50), 200_000, len),
+    ] {
+        let reply = send(&app, ranged(&code, range, &[("if-range", etag.as_str())])).await;
+        assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT, "{range}");
+        let content_range = format!("bytes {start}-{}/{len}", end - 1);
+        assert_eq!(reply.header(header::CONTENT_RANGE), Some(content_range.as_str()), "{range}");
+        assert_eq!(reply.header(header::CONTENT_LENGTH), Some((end - start).to_string().as_str()));
+        assert_eq!(reply.header(header::ETAG), Some(etag.as_str()));
+        assert_eq!(reply.body, full.body.slice(start..end), "{range}");
+    }
+
+    // Several ranges, or a resume against another archive, get it all
+    for reply in [
+        send(&app, ranged(&code, "bytes=0-1,5-6", &[])).await,
+        send(&app, ranged(&code, "bytes=1000-", &[("if-range", "\"other\"")])).await,
+    ] {
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, full.body);
+    }
+
+    let past_the_end = format!("bytes={len}-");
+    let reply = send(&app, ranged(&code, &past_the_end, &[])).await;
+    assert_eq!(reply.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(reply.body.is_empty(), "curl -C - reads an empty 416 as already complete");
+    let unsatisfied = format!("bytes */{len}");
+    assert_eq!(reply.header(header::CONTENT_RANGE), Some(unsatisfied.as_str()));
+    let reply = send(&app, ranged(&code, &past_the_end, &[("accept", JSON)])).await;
+    reply.assert_json_error(StatusCode::RANGE_NOT_SATISFIABLE, "RANGE_NOT_SATISFIABLE");
+
+    // A file gone since the download began: the old ETag no longer resumes
+    send(&app, request(Method::DELETE, &format!("/{doomed}?token={doomed_token}"), &[], "")).await;
+    let reply = send(&app, ranged(&code, "bytes=1000-", &[("if-range", etag.as_str())])).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_ne!(reply.header(header::ETAG), Some(etag.as_str()));
+    assert_eq!(unzip(&reply).len(), 1);
+}
+
+#[tokio::test]
+async fn zip_entries_unpack_on_windows_and_compare_in_nfc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let (code, token) = collect(&app, "").await;
+    for name in ["caf\u{e9}.txt", "cafe\u{301}.txt", "CON.txt", "a<b>|c?.txt", "notes.txt. ", "lpt1"] {
+        join(&app, &code, &token, name, b"x").await;
+    }
+    let zip = unzip(&download_all(&app, &code).await);
+    let entries: Vec<String> = zip.file_names().map(|name| name.unwrap().into_owned()).collect();
+    assert_eq!(entries, ["caf\u{e9}.txt", "caf\u{e9} (2).txt", "_CON.txt", "a_b__c_.txt", "notes.txt", "_lpt1"]);
+}
+
+#[tokio::test]
+async fn zip_entries_carry_their_upload_time_in_utc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = test_app(test_state(tmp.path()).await);
+    let (code, token) = collect(&app, "").await;
+    let before = Utc::now().timestamp() as u32;
+    join(&app, &code, &token, "a.txt", b"x").await;
+    let after = Utc::now().timestamp() as u32;
+
+    let mut zip = unzip(&download_all(&app, &code).await);
+    let file = zip.by_index_raw(0).unwrap();
+    let stamps: Vec<u32> = file
+        .extra_data_fields()
+        .filter_map(|field| match field {
+            ::zip::extra_fields::ExtraField::ExtendedTimestamp(stamp) => stamp.mod_time(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stamps.len(), 1, "one extended timestamp");
+    assert!((before..=after).contains(&stamps[0]), "{before} <= {} <= {after}", stamps[0]);
+}
+
 // ── Deleting and expiry ─────────────────────────────────────────────────────
 
 async fn filled(app: &Router, count: usize) -> (String, String, Vec<(String, String)>) {
@@ -730,6 +829,61 @@ async fn files_and_collections_never_share_a_code() {
     send(&app, put("/?name=b.txt", "hello"))
         .await
         .assert_json_error(StatusCode::INTERNAL_SERVER_ERROR, "CODE_GENERATION_FAILED");
+}
+
+// The upload picks the last free code and streams; meanwhile a collection,
+// checking before the upload's row exists, picks the same one
+#[tokio::test]
+async fn a_code_a_collection_takes_mid_upload_is_never_shared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = test_state(tmp.path()).await;
+    state.config.code_min_len = 1;
+    state.config.code_max_len = 1;
+    state.config.code_retries = 2_000;
+    let app = test_app(state.clone());
+    let now = Utc::now().to_rfc3339();
+    let later = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
+    let (free, taken) = CODE_ALPHABET.split_last().unwrap();
+    for code in taken.iter().map(|byte| (*byte as char).to_string()) {
+        sqlx::query("INSERT INTO uploads (code, original_filename, stored_path, size_bytes, created_at, expires_at) VALUES (?1, 'x', '', 1, ?2, ?3)")
+            .bind(code)
+            .bind(&now)
+            .bind(&later)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    let (chunks, received) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let body = futures_util::stream::unfold(received, |mut received| async {
+        received.recv().await.map(|chunk| (chunk, received))
+    });
+    let streaming = Request::put("/?name=late.txt").body(Body::from_stream(body)).unwrap();
+    let upload = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, streaming).await }
+    });
+    for chunk in ["first ", "second"] {
+        chunks.send(Ok(Bytes::from(chunk))).await.unwrap();
+    }
+    let created = send(&app, request(Method::POST, "/collections", &[], "")).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let free = (*free as char).to_string();
+    assert_eq!(created.json()["code"], free);
+    drop(chunks);
+
+    let reply = upload.await.unwrap();
+    reply.assert_json_error(StatusCode::INTERNAL_SERVER_ERROR, "CODE_GENERATION_FAILED");
+    let holders = sqlx::query_scalar::<_, i64>(
+        "SELECT (SELECT COUNT(*) FROM uploads WHERE code = ?1) + (SELECT COUNT(*) FROM collections WHERE code = ?1)",
+    )
+    .bind(&free)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(holders, 1, "{free} names one thing");
+    assert_eq!(listing(&app, &free).await["code"], free, "and it is the collection");
+    assert!(!upload_file_path(&state.config, &free).exists(), "the refused file is not kept");
 }
 
 // ── Retry-After ─────────────────────────────────────────────────────────────

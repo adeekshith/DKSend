@@ -79,18 +79,18 @@
           <div class="link-list">
             <div class="link-row">
               <span class="row-label">Page</span>
-              <input type="text" readonly value="{{ download_page_url }}">
+              <input type="text" readonly aria-label="Page link" value="{{ download_page_url }}">
               <button type="button" class="btn btn-secondary" data-copy="{{ download_page_url }}">Copy</button>
             </div>
             <div class="link-row">
               <span class="row-label">Raw</span>
-              <input type="text" readonly value="{{ download_url }}">
+              <input type="text" readonly aria-label="Raw link" value="{{ download_url }}">
               <button type="button" class="btn btn-secondary" data-copy="{{ download_url }}">Copy</button>
             </div>
             {%- if !sha256_hex.is_empty() %}
             <div class="link-row hash-row">
               <span class="row-label">SHA-256</span>
-              <input type="text" readonly value="{{ sha256_hex }}">
+              <input type="text" readonly aria-label="SHA-256" value="{{ sha256_hex }}">
               <button type="button" class="btn btn-secondary" data-copy="{{ sha256_hex }}">Copy</button>
             </div>
             {%- endif %}

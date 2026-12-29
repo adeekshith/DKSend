@@ -1181,6 +1181,12 @@ async fn responses_match_the_openapi_spec() {
     contract.check(&app, "/{code}", get(&format!("/{collection}"), BROWSER)).await;
     contract.check(&app, "/{code}/{filename}", get(&format!("/{collection}/a.txt"), BROWSER)).await;
     contract.check(&app, "/zip/{code}", get(&format!("/zip/{collection}"), CURL)).await;
+    let zip_uri = format!("/zip/{collection}");
+    contract.check(&app, "/zip/{code}", request(Method::GET, &zip_uri, &[("range", "bytes=10-")], "")).await;
+    for accept in [JSON, CURL] {
+        let past_the_end = [("accept", accept), ("range", "bytes=99999999-")];
+        contract.check(&app, "/zip/{code}", request(Method::GET, &zip_uri, &past_the_end, "")).await;
+    }
     for accept in [JSON, CURL] {
         contract.check(&app, "/zip/{code}", get("/zip/nope42", accept)).await;
         contract.check(&app, "/zip/{code}", get(&format!("/zip/{lapsed}"), accept)).await;

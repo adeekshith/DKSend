@@ -75,9 +75,9 @@ The web UI shows an "Upload token" field when a token is configured. Downloads s
 
 ## Collections
 
-One link for many files. In the web UI, pick or drop more than one file and leave **One link for all files** ticked: the page creates a collection, uploads the files into it one by one, and shows one result card with the collection's link, its QR code and a Delete all link. Untick it for a separate link per file.
+One link for many files. In the web UI, pick or drop more than one file and leave **One link for all files** ticked: the page creates a collection, uploads the files into it one by one, and shows one result card with the collection's link, its QR code and a Delete all link. Its list of files has a Delete link for each one. Untick it for a separate link per file.
 
-The collection's page at `/{code}` shows every file as a tile (images as thumbnails, everything else by kind and size), each linking to its own download page, and **Download all (.zip)**. The zip is built while it is sent, uncompressed, so a large collection needs no extra disk or memory on the server; past 4 GiB it uses ZIP64. Entry names are the files' names with `/`, `\` and `:` replaced by `_`, and repeats, ignoring case, numbered `a.jpg`, `a (2).jpg`.
+The collection's page at `/{code}` shows every file as a tile (images as thumbnails, everything else by kind and size), each linking to its own download page, and **Download all (.zip)**. The zip is built while it is sent, uncompressed, so a large collection needs no extra disk or memory on the server; past 4 GiB it uses ZIP64. An interrupted Download all resumes like any download (`curl -fL -C - -o all.zip <zip_url>`, or a browser's resume). Entry names unpack on any system: the files' names in Unicode NFC, with `/ \ : < > " | ? *` replaced by `_`, trailing dots and spaces trimmed, Windows device names like `CON` prefixed with `_`, and repeats, ignoring case, numbered `a.jpg`, `a (2).jpg`. Each entry carries its upload time in UTC, so unzippers show it in local time.
 
 From the command line, create a collection, then upload into it with its `delete_token` as `X-Collection-Token` (`--url-query` needs curl 7.87 or later; it keeps the file's name in the URL path, which a `?collection=` written into the URL would drop):
 

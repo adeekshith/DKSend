@@ -380,6 +380,18 @@ describe('drag and drop upload', () => {
     assert.equal(labelMatches.length, 4, 'expected four row-label spans');
   });
 
+  it('names every link field in the result block', async () => {
+    const file = { name: 'doc.pdf', size: 2048 };
+    dom.dropZone.dispatchEvent(
+      makeEvent('drop', { dataTransfer: { files: [file] } }),
+    );
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await new Promise((r) => setTimeout(r, 10));
+    const fields = dom.resultDiv.innerHTML.match(/<input[^>]*>/g) || [];
+    const names = fields.map((field) => field.match(/aria-label="([^"]*)"/)?.[1]);
+    assert.deepEqual(names, ['Page link', 'Raw link', 'SHA-256', 'Delete link']);
+  });
+
   it('renders the delete link with a copy button', async () => {
     const file = { name: 'doc.pdf', size: 2048 };
     dom.dropZone.dispatchEvent(
@@ -909,6 +921,30 @@ describe('one link for many files', () => {
     assert.ok(listed.indexOf('b.bin') < listed.indexOf('a.txt'), 'failures first');
     assert.ok(listed.includes('too big'), 'with their reason');
     assert.ok(dom.uploadForm.classList.contains('hidden'));
+  });
+
+  it("names the card's link fields and lists a Delete link for each file that landed", async () => {
+    const dom = makeDom();
+    loadApp(dom, {
+      responses: [
+        { status: 201, json: COLLECTION_JSON },
+        { status: 201, json: { ...fileJson('a.txt', 10), delete_url: 'http://localhost/delete/aaa?token=t1' } },
+        { status: 413, json: { success: false, error: { message: 'too big' } } },
+      ],
+    });
+    dom.oneLink.checked = true;
+    pick(dom, [{ name: 'a.txt', size: 10 }, { name: 'b.bin', size: 20 }]);
+    dom.uploadForm.dispatchEvent(makeEvent('submit'));
+    await tick();
+
+    const html = dom.resultDiv.innerHTML;
+    assert.ok(html.includes(`readonly aria-label="Page link" value="${COLLECTION_JSON.page_url}"`), html);
+    assert.ok(html.includes(`readonly aria-label="Delete all link" value="${COLLECTION_JSON.delete_url}"`), html);
+    assert.ok(
+      html.includes('<a class="file-delete" href="http://localhost/delete/aaa?token=t1" target="_blank" rel="noopener" aria-label="Delete a.txt">Delete</a>'),
+      html,
+    );
+    assert.ok(!html.includes('aria-label="Delete b.bin"'), 'a failed file has nothing to delete');
   });
 
   it('keeps separate links when the option is off', async () => {
